@@ -1,0 +1,280 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  N Wallet AWS Setup - Cognito User Pool + IAM Role for
+  Chrome extension cryptocurrency wallet authentication.
+  KMS key management is handled separately by nsuite-kmscli.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: N Wallet Chrome拡張機能
+        Parameters:
+          - ChromeExtensionId
+      - Label:
+          default: Cognito設定
+        Parameters:
+          - CognitoDomainPrefix
+          - IdTokenValidityHours
+          - RefreshTokenValidityDays
+      - Label:
+          default: IAM設定
+        Parameters:
+          - RoleName
+    ParameterLabels:
+      ChromeExtensionId:
+        default: Chrome拡張機能ID
+      CognitoDomainPrefix:
+        default: Cognitoドメインプレフィックス
+      RoleName:
+        default: IAMロール名
+      IdTokenValidityHours:
+        default: IDトークン有効期限（時間）
+      RefreshTokenValidityDays:
+        default: リフレッシュトークン有効期限（日）
+
+Parameters:
+  ChromeExtensionId:
+    Type: String
+    AllowedPattern: '[a-p]{32}'
+    ConstraintDescription: Chrome拡張機能IDは32文字の英小文字(a-p)です
+    Description: >-
+      N Wallet Chrome拡張機能のID。
+      chrome://extensions でデベロッパーモードを有効にすると確認できます。
+
+  CognitoDomainPrefix:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9-]{0,62}'
+    ConstraintDescription: 英小文字・数字・ハイフンのみ（先頭はハイフン不可、63文字以内）
+    Description: >-
+      Cognito Hosted UIのドメインプレフィックス（グローバルに一意である必要があります）。
+      例: my-company-nwallet
+
+  RoleName:
+    Type: String
+    Default: NWalletRole
+    AllowedPattern: '[a-zA-Z0-9+=,.@_-]{1,64}'
+    Description: >-
+      IAMロール名。N Walletのデフォルト設定に合わせて「NWalletRole」を推奨します。
+
+  IdTokenValidityHours:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 24
+    Description: IDトークンの有効期限（時間）。デフォルト 1時間
+
+  RefreshTokenValidityDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 3650
+    Description: リフレッシュトークンの有効期限（日）。デフォルト 30日
+
+Resources:
+  # ============================================================
+  # (A) Cognito User Pool
+  # ============================================================
+  NWalletUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub 'NWalletUserPool-${AWS::StackName}'
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      MfaConfiguration: OPTIONAL
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      UsernameConfiguration:
+        CaseSensitive: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+      UserPoolTags:
+        Application: NWallet
+
+  # ============================================================
+  # (B) Cognito App Client
+  # ============================================================
+  NWalletAppClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub 'nwallet-extension-${AWS::StackName}'
+      UserPoolId: !Ref NWalletUserPool
+      # パブリッククライアント（Chrome拡張機能はclient_secretを保持できない）
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthFlowsUserPoolClient: true
+      # ウォレットのscope: 'openid' に対応。email/profileも追加
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      # ウォレットのredirect URI: https://<extensionId>.chromiumapp.org/callback
+      CallbackURLs:
+        - !Sub 'https://${ChromeExtensionId}.chromiumapp.org/callback'
+      LogoutURLs:
+        - !Sub 'https://${ChromeExtensionId}.chromiumapp.org/callback'
+      SupportedIdentityProviders:
+        - COGNITO
+      IdTokenValidity: !Ref IdTokenValidityHours
+      AccessTokenValidity: !Ref IdTokenValidityHours
+      RefreshTokenValidity: !Ref RefreshTokenValidityDays
+      TokenValidityUnits:
+        IdToken: hours
+        AccessToken: hours
+        RefreshToken: days
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  # ============================================================
+  # (C) Cognito Hosted UI Domain
+  # ============================================================
+  NWalletUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref NWalletUserPool
+
+  # ============================================================
+  # (D) IAM OIDCプロバイダー
+  # ============================================================
+  NWalletOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${NWalletUserPool}'
+      ClientIdList:
+        - !Ref NWalletAppClient
+      # 2023年7月以降、AWSがCA証明書ライブラリで検証するためダミー値で可
+      ThumbprintList:
+        - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      Tags:
+        - Key: Application
+          Value: NWallet
+
+  # ============================================================
+  # (E) IAMロール（KMS操作権限付き）
+  # ============================================================
+  NWalletRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      # ウォレットのDurationSeconds: 3600 と一致
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !GetAtt NWalletOidcProvider.Arn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                # IDトークンのaudクレーム = App Client ID を検証
+                !Sub 'cognito-idp.${AWS::Region}.amazonaws.com/${NWalletUserPool}:aud':
+                  !Ref NWalletAppClient
+      Policies:
+        - PolicyName: NWalletKmsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # 署名・公開鍵取得・キー情報取得（secp256k1キーのみ）
+              - Sid: KmsSigningOperations
+                Effect: Allow
+                Action:
+                  - kms:Sign
+                  - kms:GetPublicKey
+                  - kms:DescribeKey
+                Resource: !Sub 'arn:aws:kms:*:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals:
+                    kms:KeySpec: ECC_SECG_P256K1
+              # キー一覧・ポリシー一覧（リソースレベル制限不可）
+              - Sid: KmsListOperations
+                Effect: Allow
+                Action:
+                  - kms:ListKeys
+                  - kms:ListAliases
+                  - kms:ListKeyPolicies
+                Resource: '*'
+              # キー作成（secp256k1署名キーのみ、nsuite-kmscliが使用）
+              - Sid: KmsKeyCreation
+                Effect: Allow
+                Action:
+                  - kms:CreateKey
+                  - kms:CreateAlias
+                  - kms:TagResource
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:KeySpec: ECC_SECG_P256K1
+                    kms:KeyUsage: SIGN_VERIFY
+      Tags:
+        - Key: Application
+          Value: NWallet
+
+Outputs:
+  IssuerUrl:
+    Description: >-
+      【ウォレット設定値①】N Walletの「Issuer URL」フィールドにこの値を貼り付けてください
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${NWalletUserPool}'
+
+  ClientId:
+    Description: >-
+      【ウォレット設定値②】N Walletの「Client ID」フィールドにこの値を貼り付けてください
+    Value: !Ref NWalletAppClient
+
+  AwsAccountId:
+    Description: >-
+      【ウォレット設定値③】N Walletの「AWS Account ID」フィールドにこの値を貼り付けてください
+    Value: !Ref AWS::AccountId
+
+  RoleName:
+    Description: >-
+      【ウォレット設定値④】N Walletの「IAMロール名」フィールドにこの値を貼り付けてください
+    Value: !Ref RoleName
+
+  CognitoLoginUrl:
+    Description: Cognito Hosted UIのログインURL（動作確認用）
+    Value: !Sub >-
+      https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${NWalletAppClient}&response_type=code&scope=openid+email+profile&redirect_uri=https://${ChromeExtensionId}.chromiumapp.org/callback
+
+  UserPoolId:
+    Description: Cognito User Pool ID（管理用）
+    Value: !Ref NWalletUserPool
+
+  WalletConfigJson:
+    Description: >-
+      ウォレット設定値のJSON（プログラム的に使用する場合）
+    Value: !Sub |
+      {"issuerUrl":"https://cognito-idp.${AWS::Region}.amazonaws.com/${NWalletUserPool}","clientId":"${NWalletAppClient}","awsAccountId":"${AWS::AccountId}","roleName":"${RoleName}"}
+
+  NextSteps:
+    Description: 【次のステップ】KMS署名キーの作成
+    Value: >-
+      インフラ構築が完了しました。
+      次に nsuite-kmscli で KMS署名キー（secp256k1）を作成してください:
+      https://github.com/nsuiteio/nsuite-kmscli
