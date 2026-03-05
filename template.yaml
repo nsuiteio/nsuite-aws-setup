@@ -180,11 +180,6 @@ Resources:
   # ============================================================
   NWalletRole:
     Type: AWS::IAM::Role
-    Metadata:
-      cfn-lint:
-        config:
-          ignore_checks:
-            - E0000
     Properties:
       RoleName: !Ref RoleName
       # ウォレットのDurationSeconds: 3600 と一致

@@ -1,0 +1,5 @@
+ignore_checks:
+  # !Sub をYAMLマップキーに使う記法はCloudFormationでは有効だが
+  # cfn-lintのYAMLパーサーがdictキーをハッシュできない既知の制限
+  # 対象: NWalletRole の AssumeRolePolicyDocument Condition
+  - E0000
