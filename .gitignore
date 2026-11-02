@@ -1,7 +1,6 @@
-# AWS
-*.pem
-.aws-sam/
-packaged-template.yaml
+# Python
+__pycache__/
+*.pyc
 
 # IDE
 .idea/
@@ -12,6 +11,3 @@ packaged-template.yaml
 # OS
 .DS_Store
 Thumbs.db
-
-# Node
-node_modules/
