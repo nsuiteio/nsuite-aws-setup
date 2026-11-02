@@ -1,0 +1,49 @@
+name: kms-mfa-release
+
+on:
+  push:
+    tags:
+      - 'kms-mfa-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Run tests
+        run: python -m unittest discover -s kms-mfa -v
+
+      # 顧客は Release の添付ファイルを実行するので、main にマージ済みのコミットからしか出さない
+      - name: Check the tag is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Check the tag matches VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          actual="$(python kms-mfa/nwallet_kms_mfa.py --version)"
+          expected="nwallet_kms_mfa.py ${TAG#kms-mfa-v}"
+          if [ "$actual" != "$expected" ]; then
+            echo "タグ ${TAG} と VERSION（${actual}）が一致しません" >&2
+            exit 1
+          fi
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" kms-mfa/nwallet_kms_mfa.py \
+            --title "KMS MFA ツール ${TAG#kms-mfa-v}" \
+            --notes "使い方と、ダウンロードしたファイルの確かめ方は kms-mfa/README.md を参照してください。" \
+            --verify-tag

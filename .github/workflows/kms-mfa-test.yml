@@ -1,0 +1,29 @@
+name: kms-mfa-test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - kms-mfa/**
+      - .github/workflows/kms-mfa-test.yml
+  push:
+    branches: [main]
+    paths:
+      - kms-mfa/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # AWS CloudShell（Amazon Linux 2023）と同じ版で確かめる
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Run tests
+        run: python -m unittest discover -s kms-mfa -v
