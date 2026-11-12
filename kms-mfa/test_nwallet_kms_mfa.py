@@ -174,11 +174,12 @@ class BuildPolicyTest(unittest.TestCase):
                     },
                 )
 
-    def test_KMSポリシーはN_Walletが呼ぶ4つの操作を許可する(self) -> None:
+    def test_KMSポリシーはN_Walletが呼ぶ5つの操作を許可する(self) -> None:
+        # ListAliases は N Wallet の「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
         policy = tool.build_kms_policy([KEY_ARN])
         by_sid = {s['Sid']: s for s in policy['Statement']}
-        self.assertEqual(by_sid['NWalletListKeys']['Action'], 'kms:ListKeys')
-        self.assertEqual(by_sid['NWalletListKeys']['Resource'], '*')
+        self.assertEqual(by_sid['NWalletListKeysAndAliases']['Action'], ['kms:ListAliases', 'kms:ListKeys'])
+        self.assertEqual(by_sid['NWalletListKeysAndAliases']['Resource'], '*')
         self.assertEqual(
             by_sid['NWalletUseKeys']['Action'],
             ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign'],
@@ -617,6 +618,21 @@ class OnboardKeysAndAccessKeyTest(unittest.TestCase):
         with redirect_stdout(out):
             tool.main(argv, aws=aws, now=lambda: NOW)
         return out.getvalue()
+
+    def test_ListAliasesが無い既存の許可には足し既存の鍵は残す(self) -> None:
+        without_aliases = tool.build_kms_policy([KEY_ARN])
+        without_aliases['Statement'][0] = {
+            'Sid': 'NWalletListKeys',
+            'Effect': 'Allow',
+            'Action': 'kms:ListKeys',
+            'Resource': '*',
+            'Condition': tool.mfa_condition(),
+        }
+        aws = self.existing_user(without_aliases, [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}])
+        out = self.run_onboard(aws, self.OTHER_KEY_ARN)
+        document = json.loads(aws.params_of('iam', 'put-user-policy')['PolicyDocument'])
+        self.assertEqual(document, tool.build_kms_policy(sorted([KEY_ARN, self.OTHER_KEY_ARN])))
+        self.assertIn('更新する', out)
 
     def test_別の鍵で実行しても既存の鍵の許可を消さずに足す(self) -> None:
         aws = self.existing_user(tool.build_kms_policy([KEY_ARN]), [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}])
