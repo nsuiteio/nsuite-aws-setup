@@ -32,6 +32,9 @@ MAX_REGISTRATION_HOURS = 72
 # N Wallet が呼ぶ KMS の操作。N Wallet（nst-wallet の lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）で
 # 呼ぶ操作が変わったら、ここも合わせる
 NWALLET_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
+# 鍵を限定できない一覧の操作。ListAliases は「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
+# （nst-wallet の lib/offscreen/kmsCandidateScan.ts。失敗しても画面は出るが、エイリアス名が出なくなる）
+NWALLET_LIST_ACTIONS = ['kms:ListAliases', 'kms:ListKeys']
 # MFA なしで許されると署名の MFA を迂回できる操作。グラント経由の利用には IAM の MFA 条件が掛からないため、
 # 自分にグラントを作れる（CreateGrant）・キーポリシーを書き換えられる（PutKeyPolicy）のも抜け道になる
 BYPASS_ACTIONS = ['kms:Sign', 'kms:CreateGrant', 'kms:PutKeyPolicy']
@@ -136,9 +139,9 @@ def build_kms_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
         'Version': '2012-10-17',
         'Statement': [
             {
-                'Sid': 'NWalletListKeys',
+                'Sid': 'NWalletListKeysAndAliases',
                 'Effect': 'Allow',
-                'Action': 'kms:ListKeys',
+                'Action': list(NWALLET_LIST_ACTIONS),
                 'Resource': '*',
                 'Condition': mfa_condition(),
             },

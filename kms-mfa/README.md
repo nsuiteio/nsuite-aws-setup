@@ -103,7 +103,7 @@ python3 nwallet_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵�
 | 作るもの | 内容 |
 |---|---|
 | IAM ユーザー | `--path /部署/` でパス付きにできる |
-| インラインポリシー `NWalletKmsSign` | `kms:ListKeys`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
+| インラインポリシー `NWalletKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
 | インラインポリシー `NWalletMfaRegistration` | MFA 登録用。期限は今から `--registration-hours` 時間後（UTC に換算して書く）。パス付きのユーザーにも一致するように、ユーザーの ARN をそのまま書く。MFA デバイスが既にあるユーザーには付けない |
 | アクセスキー | ユーザーにアクセスキーが1本も無いときだけ作る。シークレットは最後に1回だけ表示する。既にあるアクセスキーのシークレットは AWS から取り出せないので、本人に渡したものが分からなければ `aws iam delete-access-key` で削除してから実行し直す |
 
