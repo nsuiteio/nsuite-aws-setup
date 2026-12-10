@@ -18,15 +18,19 @@ N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリ�
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nwallet_kms_mfa.py"
    ```
 
-3. **実行する前に、ファイルが公開されているものと同じか確かめる**。次の2つの値が（`sha256:` の接頭辞を除いて）一致しなければ、実行せずに中止する
+3. **実行する前に、ファイルが公開されているものと同じか確かめる**。手元のファイルの値が、下の「公開している SHA-256」の表の値と一致しなければ、実行せずに中止する
 
    ```bash
-   # 手元のファイル
    sha256sum nwallet_kms_mfa.py
-   # GitHub が公開している digest
-   curl -fsSL "https://api.github.com/repos/nsuiteio/nsuite-aws-setup/releases/tags/$TAG" \
-     | python3 -c 'import json,sys; [print(a["name"], a["digest"]) for a in json.load(sys.stdin)["assets"]]'
    ```
+
+   表の値は、Release の添付ファイルとは別にこのリポジトリの `main` に置いている。Release の添付ファイルだけが差し替えられても、この照合で気付ける（GitHub が Release に付ける `digest` は添付ファイルと一緒に変わるので、照合には使わない）
+
+### 公開している SHA-256
+
+| タグ | `nwallet_kms_mfa.py` の SHA-256 |
+|---|---|
+| `kms-mfa-v1.0.0` | `9b6164083cabe0da77ff5e0f1eacb61c61559d5a00c998aa09beadc54f62af12` |
 
 4. 版を確かめる: `python3 nwallet_kms_mfa.py --version`
 
@@ -73,7 +77,9 @@ python3 nwallet_kms_mfa.py check --user <署名者の IAM ユーザー名> --key
 - simulate では判定しきれない次の2つも読み、MFA なしの経路があれば `!` で示す
   - **KMS のキーポリシー**: そのユーザーまたは `*` に、MFA の条件なしで `kms:Sign`・`kms:CreateGrant`・`kms:PutKeyPolicy` を許す文。アカウントの `root` への委任は IAM 側の判定なので対象外。`kms:GrantIsForAWSResource=true` 付きの `CreateGrant` も対象外
   - **グラント**: そのユーザーに `Sign` を許すグラント（グラントには MFA の条件を付けられない）
-- MFA 登録用ポリシーが期限内なら、その期限を表示する（判定には含めない）
+- **IAM のポリシーに、判定に使えていない条件キーがあれば注意にする**。ポリシーシミュレーターは値を知らない条件キー（`kms:ResourceAliases`・`aws:ResourceTag/...`・`aws:SourceIp` など）を不成立として扱うため、別名やタグで絞った許可は MFA の条件が無くても「拒否」と出る。どの文のキーかは分からないので、表示されたキーを使っている文に MFA の条件が付いているかを IAM コンソールで確かめる
+- MFA 登録用ポリシーが期限内なら、その期限を表示する。**MFA デバイスの登録が済んでいるのに期限内なら注意にする**（IAM ユーザーには MFA デバイスを複数登録できるため、期限まではアクセスキーだけで別のデバイスを追加できる）。表示された `aws iam delete-user-policy` で外す
+- 登録用ポリシーを読めないとき、期限の条件を読み取れないとき（無期限のおそれ）も注意にする
 - 終了コードは 0（MFA なしは拒否・MFA ありは許可・注意なし）か 1（それ以外）
 - **確かめないもの**: `iam:PutUserPolicy` で自分のポリシーを書き換える、`sts:AssumeRole` で MFA の無いロールに移る、といった IAM 全般の権限昇格
 
@@ -135,6 +141,6 @@ AWS には接続せず、aws CLI の呼び出しを差し替えてテストす�
 
 ### リリース
 
-1. `nwallet_kms_mfa.py` の `VERSION` を上げる PR をマージする
+1. `nwallet_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nwallet_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
 2. `main` で `kms-mfa-v<VERSION>` のタグを付けて push する（例: `git tag kms-mfa-v1.0.0 && git push origin kms-mfa-v1.0.0`）
 3. ワークフロー `kms-mfa-release` がテストを通し、タグと `VERSION` が一致することを確かめてから、Release に `nwallet_kms_mfa.py` を添付する

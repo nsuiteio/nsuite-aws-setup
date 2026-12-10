@@ -41,6 +41,8 @@ BYPASS_ACTIONS = ['kms:Sign', 'kms:CreateGrant', 'kms:PutKeyPolicy']
 CHECK_ACTIONS = ['kms:Sign', 'kms:GetPublicKey', 'kms:CreateGrant', 'kms:PutKeyPolicy']
 # simulate する MFA の状態: absent = 長期キー（MFA のキー自体が無い）/ false = MFA なしの GetSessionToken / true = MFA あり
 MFA_STATES = ('absent', 'false', 'true')
+# simulate に渡す（または長期キーを表すためにわざと渡さない）MFA の条件キー
+MFA_CONTEXT_KEYS = ('aws:multifactorauthpresent', 'aws:multifactorauthage')
 REQUIRED_KEY_USAGE = 'SIGN_VERIFY'
 REQUIRED_KEY_SPEC = 'ECC_SECG_P256K1'
 JST = timezone(timedelta(hours=9))
@@ -184,11 +186,35 @@ def build_registration_policy(user_arn: str, deadline: str) -> Dict[str, Any]:
     }
 
 
+# 期限の条件として読む演算子（IAM の演算子・条件キーは大文字小文字を区別しない）
+DEADLINE_OPERATORS = ('datelessthan', 'datelessthanequals', 'datelessthanifexists', 'datelessthanequalsifexists')
+
+
+def _normalize_deadline(value: Any) -> Optional[str]:
+    """ISO 8601 の日時を UTC の `YYYY-MM-DDTHH:MM:SSZ` にそろえる。読めなければ None。"""
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def registration_deadline_of(policy: Dict[str, Any]) -> Optional[str]:
-    for statement in policy.get('Statement', []):
-        value = statement.get('Condition', {}).get('DateLessThan', {}).get('aws:CurrentTime')
-        if value:
-            return value
+    """登録用ポリシーの期限（UTC）。手で直したポリシーも読めるように書き方の揺れを許し、読めなければ None（無期限扱い）。"""
+    for statement in _as_list(policy.get('Statement')):
+        condition = statement.get('Condition') if isinstance(statement, dict) else None
+        if not isinstance(condition, dict):
+            continue
+        for operator, entries in condition.items():
+            if operator.lower() not in DEADLINE_OPERATORS or not isinstance(entries, dict):
+                continue
+            for key, value in entries.items():
+                if key.lower() == 'aws:currenttime':
+                    deadlines = [_normalize_deadline(v) for v in _as_list(value)]
+                    if deadlines and all(deadlines):
+                        return max(d for d in deadlines if d)
     return None
 
 
@@ -275,21 +301,28 @@ def find_grant_bypasses(grants: Sequence[Dict[str, Any]], user_arn: str) -> List
     ]
 
 
-def simulation_context(mfa_state: str) -> List[Dict[str, Any]]:
-    """長期キー（absent）は MFA のキー自体を渡さない。MFA なしの GetSessionToken（false）はキーが false で存在する。"""
-    if mfa_state == 'absent':
-        return []
-    present = {'ContextKeyName': 'aws:MultiFactorAuthPresent', 'ContextKeyValues': [mfa_state], 'ContextKeyType': 'boolean'}
-    if mfa_state == 'false':
-        return [present]
-    return [
-        present,
-        {
-            'ContextKeyName': 'aws:MultiFactorAuthAge',
-            'ContextKeyValues': [str(MFA_MAX_AGE_SECONDS)],
-            'ContextKeyType': 'numeric',
-        },
+def _context_entry(name: str, value: str, value_type: str) -> Dict[str, Any]:
+    return {'ContextKeyName': name, 'ContextKeyValues': [value], 'ContextKeyType': value_type}
+
+
+def simulation_context(mfa_state: str, now: datetime) -> List[Dict[str, Any]]:
+    """長期キー（absent）は MFA のキー自体を渡さない。MFA なしの GetSessionToken（false）はキーが false で存在する。
+
+    時刻と TLS は実際のリクエストに必ず付くので、どの状態でも渡す（渡さないと、期限付きの登録用ポリシーなどが
+    「判定に使えていない条件キー」に出る）。
+    """
+    utc = now.astimezone(timezone.utc)
+    entries = [
+        _context_entry('aws:CurrentTime', utc.strftime('%Y-%m-%dT%H:%M:%SZ'), 'date'),
+        _context_entry('aws:EpochTime', str(int(utc.timestamp())), 'date'),
+        _context_entry('aws:SecureTransport', 'true', 'boolean'),
     ]
+    if mfa_state == 'absent':
+        return entries
+    entries.append(_context_entry('aws:MultiFactorAuthPresent', mfa_state, 'boolean'))
+    if mfa_state == 'true':
+        entries.append(_context_entry('aws:MultiFactorAuthAge', str(MFA_MAX_AGE_SECONDS), 'numeric'))
+    return entries
 
 
 # ---------------------------------------------------------------- AWS の読み取り
@@ -324,20 +357,38 @@ def list_mfa_devices(aws: AwsCli, user_name: str) -> List[Dict[str, Any]]:
     return aws.call('iam', 'list-mfa-devices', {'UserName': user_name}).get('MFADevices', [])
 
 
-def simulate(aws: AwsCli, user_arn: str, key_arns: Sequence[str], mfa_state: str) -> Dict[Tuple[str, str], str]:
+def simulate(
+    aws: AwsCli, user_arn: str, key_arns: Sequence[str], mfa_state: str, now: datetime
+) -> Tuple[Dict[Tuple[str, str], str], List[str]]:
+    """(判定, 値を渡していない条件キー) を返す。
+
+    simulate は値を知らない条件キーを不成立として扱うため、別名やタグで絞った許可は MFA の条件が無くても
+    「拒否」と出る。MissingContextValues に MFA 以外のキーがあれば、判定をそのまま信じてはいけない。
+    """
     params: Dict[str, Any] = {
         'PolicySourceArn': user_arn,
         'ActionNames': list(CHECK_ACTIONS),
         'ResourceArns': list(key_arns),
-        'ContextEntries': simulation_context(mfa_state),
+        'ContextEntries': simulation_context(mfa_state, now),
     }
     decisions: Dict[Tuple[str, str], str] = {}
+    unknown: set = set()
     while True:
         response = aws.call('iam', 'simulate-principal-policy', params)
         for result in response.get('EvaluationResults', []):
-            decisions[(result['EvalResourceName'], result['EvalActionName'])] = result['EvalDecision']
+            # 鍵が2つ以上だと EvalResourceName は雛形（arn:aws:kms:${Region}:...）になり、鍵ごとの判定は
+            # ResourceSpecificResults にだけ入る（sand で確認）。1つのときも入っていればそちらを使う
+            per_resource = result.get('ResourceSpecificResults') or []
+            for specific in per_resource:
+                decisions[(specific['EvalResourceName'], result['EvalActionName'])] = specific['EvalResourceDecision']
+            if not per_resource:
+                decisions[(result['EvalResourceName'], result['EvalActionName'])] = result['EvalDecision']
+            for entry in [result, *per_resource]:
+                unknown.update(
+                    k for k in entry.get('MissingContextValues', []) if k.lower() not in MFA_CONTEXT_KEYS
+                )
         if not response.get('IsTruncated'):
-            return decisions
+            return decisions, sorted(unknown)
         params = {**params, 'Marker': response['Marker']}
 
 
@@ -377,7 +428,9 @@ def check_key_side(aws: AwsCli, key_arn: str, user_arn: str) -> List[str]:
     return notes
 
 
-def report_simulation(key_arn: str, decisions: Dict[str, Dict[Tuple[str, str], str]]) -> bool:
+def report_simulation(
+    key_arn: str, decisions: Dict[str, Dict[Tuple[str, str], str]], unknown_keys: Sequence[str] = ()
+) -> bool:
     """1つの鍵の simulate の結果を表示し、注意があれば True を返す。"""
     print(f'  {"操作":<18}{"長期キー":<12}{"MFA なしのセッション":<14}MFA あり（1時間以内）')
     for action in CHECK_ACTIONS:
@@ -396,21 +449,55 @@ def report_simulation(key_arn: str, decisions: Dict[str, Dict[Tuple[str, str], s
     if decisions['true'].get((key_arn, 'kms:Sign')) != 'allowed':
         print('  ✗ MFA ありでも拒否されます。KMS の許可が無いか、MFA の条件が厳しすぎます（MultiFactorAuthAge は 3600 以上）')
         return True
+    if unknown_keys:
+        print(
+            f'  ✗ IAM のポリシーに、判定に使えていない条件キーがあります: {", ".join(unknown_keys)}。'
+            'この条件が付いた文は上の表に正しく出ません（条件付きの許可は MFA なしで使えても「拒否」と出ます）。'
+            'その文に MFA の条件が付いているかを IAM コンソールで確かめてください'
+        )
+        return True
     print('  ✓ IAM: MFA なしは拒否、MFA ありは許可')
     return False
 
 
-def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, now: datetime) -> None:
-    """登録用ポリシーの期限を知らせる（判定には含めない）。"""
+def _remove_registration_command(user_name: str) -> str:
+    return f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REGISTRATION_POLICY_NAME}'
+
+
+def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, now: datetime) -> bool:
+    """登録用ポリシーの期限を知らせ、注意があれば True を返す。
+
+    登録用ポリシーは MFA なしのアクセスキーに MFA デバイスの登録を許す。IAM ユーザーには MFA デバイスを複数登録
+    できるため、本人の登録が済んだ後も期限内は、流出したアクセスキーだけで別のデバイスを足して署名できる。
+    """
     try:
         policy = get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME)
     except AwsError as error:
-        print(f'{REGISTRATION_POLICY_NAME}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}')
-        return
-    deadline = registration_deadline_of(policy) if policy else None
-    if deadline and parse_deadline(deadline) > now:
-        after = '。MFA デバイスの登録が済んでいれば外してよい' if has_device else ''
-        print(f'{REGISTRATION_POLICY_NAME}: 期限 {format_jst(deadline)} まで有効{after}')
+        print(
+            f'  ✗ {REGISTRATION_POLICY_NAME}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}。'
+            '期限が切れているかを確かめられません'
+        )
+        return True
+    if policy is None:
+        return False
+    deadline = registration_deadline_of(policy)
+    if deadline is None:
+        print(
+            f'  ✗ {REGISTRATION_POLICY_NAME}: 期限を読み取れません。無期限で MFA デバイスを登録できる状態の'
+            'おそれがあります。登録が済んでいれば次のコマンドで外し、まだなら extend-registration で付け直してください\n'
+            + _remove_registration_command(user_name)
+        )
+        return True
+    if parse_deadline(deadline) <= now:
+        return False
+    print(f'{REGISTRATION_POLICY_NAME}: 期限 {format_jst(deadline)} まで有効')
+    if not has_device:
+        return False
+    print(
+        '  ✗ MFA デバイスの登録が済んでいるのに、登録用ポリシーが期限内です。期限まではアクセスキーだけで別の '
+        'MFA デバイスを追加できます。次のコマンドで外してください\n' + _remove_registration_command(user_name)
+    )
+    return True
 
 
 def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
@@ -425,13 +512,14 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
     print(f'IAM ユーザー: {user_arn}')
     devices = list_mfa_devices(aws, args.user)
     print(f'MFA デバイス: {len(devices)} 台' + ('（未登録）' if not devices else ''))
-    report_registration_policy(aws, args.user, bool(devices), now)
+    attention = report_registration_policy(aws, args.user, bool(devices), now)
 
-    decisions = {state: simulate(aws, user_arn, key_arns, state) for state in MFA_STATES}
-    attention = False
+    results = {state: simulate(aws, user_arn, key_arns, state, now) for state in MFA_STATES}
+    decisions = {state: result[0] for state, result in results.items()}
+    unknown_keys = sorted({key for _, keys in results.values() for key in keys})
     for key_arn in key_arns:
         print(f'\n鍵: {key_arn}')
-        attention = report_simulation(key_arn, decisions) or attention
+        attention = report_simulation(key_arn, decisions, unknown_keys) or attention
         notes = check_key_side(aws, key_arn, user_arn)
         for note in notes:
             print(f'  ! {note}')
