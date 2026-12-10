@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -321,7 +323,11 @@ class CheckCommandTest(unittest.TestCase):
         aws = FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed'))
         self.run_check(aws)
         contexts = [
-            {e['ContextKeyName']: e['ContextKeyValues'] for e in p.get('ContextEntries', [])}
+            {
+                e['ContextKeyName']: e['ContextKeyValues']
+                for e in p.get('ContextEntries', [])
+                if e['ContextKeyName'].startswith('aws:MultiFactorAuth')
+            }
             for s, o, p, _ in aws.calls
             if o == 'simulate-principal-policy'
         ]
@@ -416,6 +422,71 @@ class CheckCommandTest(unittest.TestCase):
         code, out = self.run_check(FakeAws(responses))
         self.assertEqual(code, 0)
         self.assertIn('NWalletMfaRegistration', out)
+
+    def test_MFAデバイスがあるのに登録用ポリシーが期限内なら注意で終わり外し方を出す(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'list-mfa-devices')] = {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]}
+        responses[('iam', 'get-user-policy')] = {
+            'PolicyDocument': tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')
+        }
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn('MFA デバイスを追加できます', out)
+        self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NWalletMfaRegistration', out)
+
+    def test_期限が切れた登録用ポリシーはMFAデバイスがあっても注意しない(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'list-mfa-devices')] = {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]}
+        responses[('iam', 'get-user-policy')] = {
+            'PolicyDocument': tool.build_registration_policy(USER_ARN, '2020-01-01T00:00:00Z')
+        }
+        code, _ = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 0)
+
+    def test_実際のリクエストに必ず付く時刻とTLSの条件キーは3つの状態すべてで渡す(self) -> None:
+        # 渡さないと、登録用ポリシーの aws:CurrentTime が「判定に使えていない条件キー」に出る（sand で確認）
+        aws = FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed'))
+        with redirect_stdout(io.StringIO()):
+            tool.main(['check', '--user', USER, '--key-arn', KEY_ARN], aws=aws, now=lambda: NOW)
+        simulations = [p for s, o, p, _ in aws.calls if o == 'simulate-principal-policy']
+        self.assertEqual(len(simulations), 3)
+        for params in simulations:
+            entries = {e['ContextKeyName']: (e['ContextKeyValues'], e['ContextKeyType']) for e in params['ContextEntries']}
+            self.assertEqual(entries['aws:CurrentTime'], (['2026-10-27T06:00:00Z'], 'date'))
+            self.assertEqual(entries['aws:EpochTime'], ([str(int(NOW.timestamp()))], 'date'))
+            self.assertEqual(entries['aws:SecureTransport'], (['true'], 'boolean'))
+
+    def simulate_with_missing(self, missing: List[str]) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+        """sand の simulate と同じく、判定は拒否のまま MissingContextValues に渡していない条件キーを返す。"""
+        base = simulate_by_mfa('implicitDeny', 'allowed')
+
+        def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+            response = base(params)
+            given = {e['ContextKeyName'] for e in params.get('ContextEntries', [])}
+            for result in response['EvaluationResults']:
+                result['MissingContextValues'] = [k for k in missing if k not in given]
+            return response
+
+        return respond
+
+    def test_simulateが値を知らない条件キーがあれば拒否と出ていても注意で終わる(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = self.simulate_with_missing(
+            ['aws:MultiFactorAuthPresent', 'kms:ResourceAliases', 'aws:ResourceTag/app']
+        )
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn('aws:ResourceTag/app, kms:ResourceAliases', out)
+        self.assertNotIn('✓ IAM', out)
+
+    def test_渡していない条件キーがMFAのものだけなら注意しない(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = self.simulate_with_missing(
+            ['aws:MultiFactorAuthPresent', 'aws:multifactorauthage']
+        )
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 0)
+        self.assertIn('✓ IAM', out)
 
     def test_KMSの呼び出しは鍵のリージョンに向ける(self) -> None:
         aws = FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed'))
@@ -733,6 +804,23 @@ class VersionTest(unittest.TestCase):
 
     def test_版はセマンティックバージョニングの形(self) -> None:
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
+
+
+class ReadmeDigestTest(unittest.TestCase):
+    """README に載せる SHA-256 は、Release の添付ファイルとは別の経路で顧客が照合するための値。"""
+
+    def test_READMEのSHA256は配布するファイルと一致する(self) -> None:
+        folder = os.path.dirname(os.path.abspath(tool.__file__))
+        with open(os.path.join(folder, 'nwallet_kms_mfa.py'), 'rb') as source:
+            digest = hashlib.sha256(source.read()).hexdigest()
+        with open(os.path.join(folder, 'README.md'), encoding='utf-8') as readme:
+            text = readme.read()
+        self.assertIn(
+            f'| `kms-mfa-v{tool.VERSION}` | `{digest}` |',
+            text,
+            'nwallet_kms_mfa.py を変えたら、README の「公開している SHA-256」の表を '
+            f'kms-mfa-v{tool.VERSION} / {digest} に直す',
+        )
 
 
 class AwsCliMissingTest(unittest.TestCase):
