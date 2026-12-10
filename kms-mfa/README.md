@@ -30,7 +30,7 @@ N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリ�
 
 | タグ | `nwallet_kms_mfa.py` の SHA-256 |
 |---|---|
-| `kms-mfa-v1.0.0` | `7f1fb69ccba2c3b8b794af9db13c113b12d3bac8b9b89c9cf4293518b78e7178` |
+| `kms-mfa-v1.0.0` | `9b6164083cabe0da77ff5e0f1eacb61c61559d5a00c998aa09beadc54f62af12` |
 
 4. 版を確かめる: `python3 nwallet_kms_mfa.py --version`
 
@@ -79,6 +79,7 @@ python3 nwallet_kms_mfa.py check --user <署名者の IAM ユーザー名> --key
   - **グラント**: そのユーザーに `Sign` を許すグラント（グラントには MFA の条件を付けられない）
 - **IAM のポリシーに、判定に使えていない条件キーがあれば注意にする**。ポリシーシミュレーターは値を知らない条件キー（`kms:ResourceAliases`・`aws:ResourceTag/...`・`aws:SourceIp` など）を不成立として扱うため、別名やタグで絞った許可は MFA の条件が無くても「拒否」と出る。どの文のキーかは分からないので、表示されたキーを使っている文に MFA の条件が付いているかを IAM コンソールで確かめる
 - MFA 登録用ポリシーが期限内なら、その期限を表示する。**MFA デバイスの登録が済んでいるのに期限内なら注意にする**（IAM ユーザーには MFA デバイスを複数登録できるため、期限まではアクセスキーだけで別のデバイスを追加できる）。表示された `aws iam delete-user-policy` で外す
+- 登録用ポリシーを読めないとき、期限の条件を読み取れないとき（無期限のおそれ）も注意にする
 - 終了コードは 0（MFA なしは拒否・MFA ありは許可・注意なし）か 1（それ以外）
 - **確かめないもの**: `iam:PutUserPolicy` で自分のポリシーを書き換える、`sts:AssumeRole` で MFA の無いロールに移る、といった IAM 全般の権限昇格
 

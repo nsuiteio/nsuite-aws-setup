@@ -186,11 +186,35 @@ def build_registration_policy(user_arn: str, deadline: str) -> Dict[str, Any]:
     }
 
 
+# 期限の条件として読む演算子（IAM の演算子・条件キーは大文字小文字を区別しない）
+DEADLINE_OPERATORS = ('datelessthan', 'datelessthanequals', 'datelessthanifexists', 'datelessthanequalsifexists')
+
+
+def _normalize_deadline(value: Any) -> Optional[str]:
+    """ISO 8601 の日時を UTC の `YYYY-MM-DDTHH:MM:SSZ` にそろえる。読めなければ None。"""
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def registration_deadline_of(policy: Dict[str, Any]) -> Optional[str]:
-    for statement in policy.get('Statement', []):
-        value = statement.get('Condition', {}).get('DateLessThan', {}).get('aws:CurrentTime')
-        if value:
-            return value
+    """登録用ポリシーの期限（UTC）。手で直したポリシーも読めるように書き方の揺れを許し、読めなければ None（無期限扱い）。"""
+    for statement in _as_list(policy.get('Statement')):
+        condition = statement.get('Condition') if isinstance(statement, dict) else None
+        if not isinstance(condition, dict):
+            continue
+        for operator, entries in condition.items():
+            if operator.lower() not in DEADLINE_OPERATORS or not isinstance(entries, dict):
+                continue
+            for key, value in entries.items():
+                if key.lower() == 'aws:currenttime':
+                    deadlines = [_normalize_deadline(v) for v in _as_list(value)]
+                    if deadlines and all(deadlines):
+                        return max(d for d in deadlines if d)
     return None
 
 
@@ -352,10 +376,17 @@ def simulate(
     while True:
         response = aws.call('iam', 'simulate-principal-policy', params)
         for result in response.get('EvaluationResults', []):
-            decisions[(result['EvalResourceName'], result['EvalActionName'])] = result['EvalDecision']
-            unknown.update(
-                k for k in result.get('MissingContextValues', []) if k.lower() not in MFA_CONTEXT_KEYS
-            )
+            # 鍵が2つ以上だと EvalResourceName は雛形（arn:aws:kms:${Region}:...）になり、鍵ごとの判定は
+            # ResourceSpecificResults にだけ入る（sand で確認）。1つのときも入っていればそちらを使う
+            per_resource = result.get('ResourceSpecificResults') or []
+            for specific in per_resource:
+                decisions[(specific['EvalResourceName'], result['EvalActionName'])] = specific['EvalResourceDecision']
+            if not per_resource:
+                decisions[(result['EvalResourceName'], result['EvalActionName'])] = result['EvalDecision']
+            for entry in [result, *per_resource]:
+                unknown.update(
+                    k for k in entry.get('MissingContextValues', []) if k.lower() not in MFA_CONTEXT_KEYS
+                )
         if not response.get('IsTruncated'):
             return decisions, sorted(unknown)
         params = {**params, 'Marker': response['Marker']}
@@ -429,6 +460,10 @@ def report_simulation(
     return False
 
 
+def _remove_registration_command(user_name: str) -> str:
+    return f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REGISTRATION_POLICY_NAME}'
+
+
 def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, now: datetime) -> bool:
     """登録用ポリシーの期限を知らせ、注意があれば True を返す。
 
@@ -438,18 +473,29 @@ def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, no
     try:
         policy = get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME)
     except AwsError as error:
-        print(f'{REGISTRATION_POLICY_NAME}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}')
+        print(
+            f'  ✗ {REGISTRATION_POLICY_NAME}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}。'
+            '期限が切れているかを確かめられません'
+        )
+        return True
+    if policy is None:
         return False
-    deadline = registration_deadline_of(policy) if policy else None
-    if not deadline or parse_deadline(deadline) <= now:
+    deadline = registration_deadline_of(policy)
+    if deadline is None:
+        print(
+            f'  ✗ {REGISTRATION_POLICY_NAME}: 期限を読み取れません。無期限で MFA デバイスを登録できる状態の'
+            'おそれがあります。登録が済んでいれば次のコマンドで外し、まだなら extend-registration で付け直してください\n'
+            + _remove_registration_command(user_name)
+        )
+        return True
+    if parse_deadline(deadline) <= now:
         return False
     print(f'{REGISTRATION_POLICY_NAME}: 期限 {format_jst(deadline)} まで有効')
     if not has_device:
         return False
     print(
         '  ✗ MFA デバイスの登録が済んでいるのに、登録用ポリシーが期限内です。期限まではアクセスキーだけで別の '
-        'MFA デバイスを追加できます。次のコマンドで外してください\n'
-        f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REGISTRATION_POLICY_NAME}'
+        'MFA デバイスを追加できます。次のコマンドで外してください\n' + _remove_registration_command(user_name)
     )
     return True
 

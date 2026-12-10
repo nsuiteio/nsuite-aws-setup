@@ -488,6 +488,84 @@ class CheckCommandTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('✓ IAM', out)
 
+    def test_鍵が複数なら鍵ごとの判定をResourceSpecificResultsから読む(self) -> None:
+        # sand で確認: 鍵が2つ以上だと EvalResourceName は雛形になり、鍵ごとの判定と不足キーは ResourceSpecificResults に入る
+        key_b = KEY_ARN.replace(KEY_ID, 'bbbbbbbb-12ab-34cd-56ef-1234567890ab')
+
+        def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+            state = mfa_state(params)
+            return {
+                'EvaluationResults': [
+                    {
+                        'EvalActionName': action,
+                        'EvalResourceName': 'arn:aws:kms:${Region}:${Account}:${ResourceType}/${Id}',
+                        'EvalDecision': 'implicitDeny',
+                        'ResourceSpecificResults': [
+                            {
+                                'EvalResourceName': key,
+                                'EvalResourceDecision': 'allowed' if state == 'true' else 'implicitDeny',
+                                'MissingContextValues': ['kms:ResourceAliases'] if key == key_b else [],
+                            }
+                            for key in params['ResourceArns']
+                        ],
+                    }
+                    for action in params['ActionNames']
+                ],
+                'IsTruncated': False,
+            }
+
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = respond
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = tool.main(['check', '--user', USER, '--key-arn', KEY_ARN, '--key-arn', key_b], aws=FakeAws(responses))
+        text = out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertNotIn('不明', text)
+        self.assertNotIn('MFA ありでも拒否', text)
+        self.assertIn('kms:ResourceAliases', text)
+
+    def test_登録用ポリシーを読めなければ注意で終わる(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'get-user-policy')] = tool.AwsError('AccessDenied', 'denied')
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn('読めませんでした', out)
+
+    def registration_policy_with(self, condition: Any) -> Dict[str, Any]:
+        return {
+            'PolicyDocument': {
+                'Version': '2012-10-17',
+                'Statement': {
+                    'Effect': 'Allow',
+                    'Action': ['iam:CreateVirtualMFADevice', 'iam:EnableMFADevice'],
+                    'Resource': '*',
+                    **({'Condition': condition} if condition is not None else {}),
+                },
+            }
+        }
+
+    def test_期限の書き方が違う登録用ポリシーも期限内と読む(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'list-mfa-devices')] = {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]}
+        responses[('iam', 'get-user-policy')] = self.registration_policy_with(
+            {'datelessthanequals': {'AWS:CurrentTime': '2099-01-01T09:00:00+09:00'}}
+        )
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn('2099-01-01 09:00（日本時間）', out)
+        self.assertIn('delete-user-policy', out)
+
+    def test_期限を読めない登録用ポリシーは無期限とみなして注意で終わる(self) -> None:
+        for condition in (None, {'DateLessThan': {'aws:CurrentTime': 'next week'}}):
+            with self.subTest(condition=condition):
+                responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+                responses[('iam', 'get-user-policy')] = self.registration_policy_with(condition)
+                code, out = self.run_check(FakeAws(responses))
+                self.assertEqual(code, 1)
+                self.assertIn('期限を読み取れません', out)
+                self.assertIn('delete-user-policy', out)
+
     def test_KMSの呼び出しは鍵のリージョンに向ける(self) -> None:
         aws = FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed'))
         self.run_check(aws)
