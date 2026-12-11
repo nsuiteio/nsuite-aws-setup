@@ -1,4 +1,4 @@
-"""nwallet_kms_mfa.py のテスト。AWS には接続せず、aws CLI の呼び出しを FakeAws に差し替える。
+"""nsuite_kms_mfa.py のテスト。AWS には接続せず、aws CLI の呼び出しを FakeAws に差し替える。
 
 実行: python3 -m unittest discover -s tools/kms-mfa
 """
@@ -14,7 +14,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-import nwallet_kms_mfa as tool
+import nsuite_kms_mfa as tool
 
 ACCOUNT = '123456789012'
 USER = 'signer-a'
@@ -139,7 +139,7 @@ class ParseKeyArnTest(unittest.TestCase):
         self.assertEqual(tool.parse_key_arn(KEY_ARN), ('ap-northeast-1', ACCOUNT))
 
     def test_エイリアスや鍵IDだけは受け付けない(self) -> None:
-        for value in [KEY_ID, f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:alias/nwallet', 'alias/x']:
+        for value in [KEY_ID, f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:alias/nsuite', 'alias/x']:
             with self.subTest(value=value):
                 with self.assertRaises(tool.UsageError):
                     tool.parse_key_arn(value)
@@ -176,17 +176,17 @@ class BuildPolicyTest(unittest.TestCase):
                     },
                 )
 
-    def test_KMSポリシーはN_Walletが呼ぶ5つの操作を許可する(self) -> None:
-        # ListAliases は N Wallet の「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
+    def test_KMSポリシーはN_Suiteのウォレットが呼ぶ5つの操作を許可する(self) -> None:
+        # ListAliases は N Suite のウォレットの「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
         policy = tool.build_kms_policy([KEY_ARN])
         by_sid = {s['Sid']: s for s in policy['Statement']}
-        self.assertEqual(by_sid['NWalletListKeysAndAliases']['Action'], ['kms:ListAliases', 'kms:ListKeys'])
-        self.assertEqual(by_sid['NWalletListKeysAndAliases']['Resource'], '*')
+        self.assertEqual(by_sid['NsuiteListKeysAndAliases']['Action'], ['kms:ListAliases', 'kms:ListKeys'])
+        self.assertEqual(by_sid['NsuiteListKeysAndAliases']['Resource'], '*')
         self.assertEqual(
-            by_sid['NWalletUseKeys']['Action'],
+            by_sid['NsuiteUseKeys']['Action'],
             ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign'],
         )
-        self.assertEqual(by_sid['NWalletUseKeys']['Resource'], [KEY_ARN])
+        self.assertEqual(by_sid['NsuiteUseKeys']['Resource'], [KEY_ARN])
 
     def test_登録用ポリシーはdocsと同じ操作に期限を付ける(self) -> None:
         policy = tool.build_registration_policy(USER_ARN, '2026-10-27T07:00:00Z')
@@ -421,7 +421,7 @@ class CheckCommandTest(unittest.TestCase):
         }
         code, out = self.run_check(FakeAws(responses))
         self.assertEqual(code, 0)
-        self.assertIn('NWalletMfaRegistration', out)
+        self.assertIn('NsuiteMfaRegistration', out)
 
     def test_MFAデバイスがあるのに登録用ポリシーが期限内なら注意で終わり外し方を出す(self) -> None:
         responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
@@ -432,7 +432,7 @@ class CheckCommandTest(unittest.TestCase):
         code, out = self.run_check(FakeAws(responses))
         self.assertEqual(code, 1)
         self.assertIn('MFA デバイスを追加できます', out)
-        self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NWalletMfaRegistration', out)
+        self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NsuiteMfaRegistration', out)
 
     def test_期限が切れた登録用ポリシーはMFAデバイスがあっても注意しない(self) -> None:
         responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
@@ -628,7 +628,7 @@ class OnboardCommandTest(unittest.TestCase):
         code, out = self.run_onboard(aws, '--dry-run')
         self.assertEqual(code, 0)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
-        for expected in ['ユーザーを作成', 'NWalletKmsSign', 'NWalletMfaRegistration', 'アクセスキーを作成']:
+        for expected in ['ユーザーを作成', 'NsuiteKmsSign', 'NsuiteMfaRegistration', 'アクセスキーを作成']:
             self.assertIn(expected, out)
 
     def test_実行するとdocsの手順と同じ設定を作る(self) -> None:
@@ -640,9 +640,9 @@ class OnboardCommandTest(unittest.TestCase):
             ['iam create-user', 'iam put-user-policy', 'iam put-user-policy', 'iam create-access-key'],
         )
         policies = self.put_policies(aws)
-        self.assertEqual(policies['NWalletKmsSign'], tool.build_kms_policy([KEY_ARN]))
+        self.assertEqual(policies['NsuiteKmsSign'], tool.build_kms_policy([KEY_ARN]))
         self.assertEqual(
-            policies['NWalletMfaRegistration'],
+            policies['NsuiteMfaRegistration'],
             tool.build_registration_policy(USER_ARN, '2026-10-27T07:00:00Z'),
         )
 
@@ -655,13 +655,13 @@ class OnboardCommandTest(unittest.TestCase):
         aws = FakeAws(onboard_responses())
         self.run_onboard(aws, '--yes', '--path', '/sales/')
         self.assertEqual(aws.params_of('iam', 'create-user'), {'UserName': USER, 'Path': '/sales/'})
-        registration = self.put_policies(aws)['NWalletMfaRegistration']
+        registration = self.put_policies(aws)['NsuiteMfaRegistration']
         self.assertEqual(registration['Statement'][1]['Resource'], f'arn:aws:iam::{ACCOUNT}:user/sales/{USER}')
 
     def test_2回目は何も作らず差分なしと報告する(self) -> None:
         existing = {
-            'NWalletKmsSign': tool.build_kms_policy([KEY_ARN]),
-            'NWalletMfaRegistration': tool.build_registration_policy(USER_ARN, '2026-10-27T07:00:00Z'),
+            'NsuiteKmsSign': tool.build_kms_policy([KEY_ARN]),
+            'NsuiteMfaRegistration': tool.build_registration_policy(USER_ARN, '2026-10-27T07:00:00Z'),
         }
         aws = FakeAws(
             onboard_responses(
@@ -690,7 +690,7 @@ class OnboardCommandTest(unittest.TestCase):
             )
         )
         _, out = self.run_onboard(aws, '--yes')
-        self.assertNotIn('NWalletMfaRegistration', self.put_policies(aws))
+        self.assertNotIn('NsuiteMfaRegistration', self.put_policies(aws))
         self.assertIn('ARN を入力', out)
 
     def test_署名用でない鍵なら何も作らずに止める(self) -> None:
@@ -731,7 +731,7 @@ class OnboardCommandTest(unittest.TestCase):
                 {
                     ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
                     ('iam', 'get-user-policy'): lambda p: (
-                        {'PolicyDocument': expired} if p['PolicyName'] == 'NWalletMfaRegistration' else {'PolicyDocument': tool.build_kms_policy([KEY_ARN])}
+                        {'PolicyDocument': expired} if p['PolicyName'] == 'NsuiteMfaRegistration' else {'PolicyDocument': tool.build_kms_policy([KEY_ARN])}
                     ),
                     ('iam', 'list-access-keys'): {'AccessKeyMetadata': [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}]},
                 }
@@ -751,7 +751,7 @@ class OnboardKeysAndAccessKeyTest(unittest.TestCase):
                 {
                     ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
                     ('iam', 'get-user-policy'): lambda p: (
-                        {'PolicyDocument': kms_policy} if p['PolicyName'] == 'NWalletKmsSign' else (_ for _ in ()).throw(no_such_entity())
+                        {'PolicyDocument': kms_policy} if p['PolicyName'] == 'NsuiteKmsSign' else (_ for _ in ()).throw(no_such_entity())
                     ),
                     ('iam', 'list-mfa-devices'): {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]},
                     ('iam', 'list-access-keys'): {'AccessKeyMetadata': keys},
@@ -771,7 +771,7 @@ class OnboardKeysAndAccessKeyTest(unittest.TestCase):
     def test_ListAliasesが無い既存の許可には足し既存の鍵は残す(self) -> None:
         without_aliases = tool.build_kms_policy([KEY_ARN])
         without_aliases['Statement'][0] = {
-            'Sid': 'NWalletListKeys',
+            'Sid': 'NsuiteListKeys',
             'Effect': 'Allow',
             'Action': 'kms:ListKeys',
             'Resource': '*',
@@ -878,7 +878,7 @@ class VersionTest(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             tool.main(['--version'])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(out.getvalue().strip(), f'nwallet_kms_mfa.py {tool.VERSION}')
+        self.assertEqual(out.getvalue().strip(), f'nsuite_kms_mfa.py {tool.VERSION}')
 
     def test_版はセマンティックバージョニングの形(self) -> None:
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
@@ -889,14 +889,14 @@ class ReadmeDigestTest(unittest.TestCase):
 
     def test_READMEのSHA256は配布するファイルと一致する(self) -> None:
         folder = os.path.dirname(os.path.abspath(tool.__file__))
-        with open(os.path.join(folder, 'nwallet_kms_mfa.py'), 'rb') as source:
+        with open(os.path.join(folder, 'nsuite_kms_mfa.py'), 'rb') as source:
             digest = hashlib.sha256(source.read()).hexdigest()
         with open(os.path.join(folder, 'README.md'), encoding='utf-8') as readme:
             text = readme.read()
         self.assertIn(
             f'| `kms-mfa-v{tool.VERSION}` | `{digest}` |',
             text,
-            'nwallet_kms_mfa.py を変えたら、README の「公開している SHA-256」の表を '
+            'nsuite_kms_mfa.py を変えたら、README の「公開している SHA-256」の表を '
             f'kms-mfa-v{tool.VERSION} / {digest} に直す',
         )
 

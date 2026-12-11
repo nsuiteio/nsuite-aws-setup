@@ -31,8 +31,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          actual="$(python kms-mfa/nwallet_kms_mfa.py --version)"
-          expected="nwallet_kms_mfa.py ${TAG#kms-mfa-v}"
+          actual="$(python kms-mfa/nsuite_kms_mfa.py --version)"
+          expected="nsuite_kms_mfa.py ${TAG#kms-mfa-v}"
           if [ "$actual" != "$expected" ]; then
             echo "タグ ${TAG} と VERSION（${actual}）が一致しません" >&2
             exit 1
@@ -43,7 +43,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" kms-mfa/nwallet_kms_mfa.py \
+          gh release create "$TAG" kms-mfa/nsuite_kms_mfa.py \
             --title "KMS MFA ツール ${TAG#kms-mfa-v}" \
             --notes "使い方と、ダウンロードしたファイルの確かめ方は kms-mfa/README.md を参照してください。" \
             --verify-tag
