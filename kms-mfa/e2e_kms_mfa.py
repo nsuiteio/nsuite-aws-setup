@@ -4,7 +4,8 @@
 
   python3 kms-mfa/e2e_kms_mfa.py --profile <profile> --account-id <12桁> --region ap-northeast-1
 
-- 実行ごとに secp256k1 の鍵を1本作り、最後に削除を予約する（7日後に削除。それまでの料金は日割りでごくわずか）
+- 鍵は --key-arn で既存の鍵（secp256k1 の署名用）を渡せる。渡した鍵は消さず、一時的に変えたキーポリシーは元に戻し、
+  足したグラントと別名も外す。渡さなければ実行ごとに鍵を1本作り、最後に削除を予約する（7日後に削除）
 - IAM ユーザーはすべてパス /kmsmfa-e2e/ に作り、最後に消す。途中で止まって残ったものは --cleanup で消す
 - 照合の要点: check が「MFA なしの経路は無い（終了コード 0）」と言ったのに、実際には MFA なしで署名できたら失敗
 
@@ -38,6 +39,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import nsuite_kms_mfa as tool
 
 PREFIX = 'kmsmfa-e2e'
+# このスクリプトが作った鍵に付けるタグ。後片付けで削除を予約するのは、このタグがある鍵だけ（渡された既存の鍵は消さない）
+CREATED_TAG = 'kmsmfa-e2e-created'
+DIRECT_USER_SID = 'E2EDirectUser'
 IAM_PATH = f'/{PREFIX}/'
 ALLOWED, DENIED, NOT_READY = '許可', '拒否', '未反映'
 STATES = ('長期キー', 'MFA なしのセッション', 'MFA あり')
@@ -224,9 +228,10 @@ class Report:
 
 
 class E2E:
-    def __init__(self, admin: Admin, account: str, run_id: str) -> None:
+    def __init__(self, admin: Admin, account: str, run_id: str, existing_key: Optional[str] = None) -> None:
         self.admin, self.account, self.run_id = admin, account, run_id
         self.report = Report()
+        self.existing_key = existing_key
         self.key_arn = ''
         self.alias = f'alias/{PREFIX}-{run_id}'
 
@@ -239,14 +244,28 @@ class E2E:
     def check(self, user: str) -> Tuple[int, str]:
         return run_tool(['--profile', self.admin.profile, 'check', '--user', user, '--key-arn', self.key_arn])
 
-    def create_key(self) -> None:
-        key = self.admin.call('kms', 'create-key', {
-            'KeySpec': tool.REQUIRED_KEY_SPEC, 'KeyUsage': tool.REQUIRED_KEY_USAGE,
-            'Description': f'{PREFIX} {self.run_id}（e2e_kms_mfa.py が作成。削除予約済みになる）',
-        })
-        self.key_arn = key['KeyMetadata']['Arn']
+    def prepare_key(self) -> None:
+        """既存の鍵を確かめて使うか、鍵を作る。F のシナリオ用に、このテスト専用の別名をその鍵に付ける。"""
+        if self.existing_key:
+            metadata = self.admin.call('kms', 'describe-key', {'KeyId': self.existing_key})['KeyMetadata']
+            actual = (metadata['KeyUsage'], metadata.get('KeySpec'), metadata['KeyState'])
+            if actual != (tool.REQUIRED_KEY_USAGE, tool.REQUIRED_KEY_SPEC, 'Enabled'):
+                raise tool.UsageError(
+                    f'{self.existing_key} は使えません（{tool.REQUIRED_KEY_USAGE} / {tool.REQUIRED_KEY_SPEC} / Enabled が必要。'
+                    f'実際は {" / ".join(str(v) for v in actual)}）'
+                )
+            self.key_arn = metadata['Arn']
+            print(f'既存の鍵を使う: {self.key_arn}', flush=True)
+        else:
+            key = self.admin.call('kms', 'create-key', {
+                'KeySpec': tool.REQUIRED_KEY_SPEC, 'KeyUsage': tool.REQUIRED_KEY_USAGE,
+                'Description': f'{PREFIX} {self.run_id}（e2e_kms_mfa.py が作成。削除予約済みになる）',
+                'Tags': [{'TagKey': CREATED_TAG, 'TagValue': self.run_id}],
+            })
+            self.key_arn = key['KeyMetadata']['Arn']
+            print(f'鍵を作成: {self.key_arn}', flush=True)
         self.admin.call('kms', 'create-alias', {'AliasName': self.alias, 'TargetKeyId': self.key_arn})
-        print(f'鍵を作成: {self.key_arn}（{self.alias}）', flush=True)
+        print(f'別名を付与: {self.alias}', flush=True)
 
     def signer(self, suffix: str, inline_policy: Optional[Dict[str, Any]] = None) -> Tuple[str, Creds]:
         user = self.name(suffix)
@@ -321,16 +340,22 @@ class E2E:
         label = 'D キーポリシーでユーザーを直接許可'
         print(f'\n{label}', flush=True)
         user, creds = self.signer('d')
-        policy = json.loads(self.admin.call('kms', 'get-key-policy', {'KeyId': self.key_arn, 'PolicyName': 'default'})['Policy'])
+        original = self.admin.call('kms', 'get-key-policy', {'KeyId': self.key_arn, 'PolicyName': 'default'})['Policy']
+        policy = json.loads(original)
         policy['Statement'].append({
-            'Sid': 'E2EDirectUser', 'Effect': 'Allow', 'Principal': {'AWS': self.user_arn(user)},
+            'Sid': DIRECT_USER_SID, 'Effect': 'Allow', 'Principal': {'AWS': self.user_arn(user)},
             'Action': ['kms:Sign', 'kms:GetPublicKey'], 'Resource': '*',
         })
         retry(lambda: self.admin.call('kms', 'put-key-policy', {
             'KeyId': self.key_arn, 'PolicyName': 'default', 'Policy': json.dumps(policy),
         }), 'MalformedPolicyDocumentException')
-        truth = probe(creds, self.key_arn, self.admin.region, None, '長期キー', PROPAGATION_SECONDS)
-        code, out = self.check(user)
+        try:
+            truth = probe(creds, self.key_arn, self.admin.region, None, '長期キー', PROPAGATION_SECONDS)
+            code, out = self.check(user)
+        finally:
+            # 既存の鍵のこともあるので、取得したときの文字列のまま戻す
+            self.admin.call('kms', 'put-key-policy', {'KeyId': self.key_arn, 'PolicyName': 'default', 'Policy': original})
+            print('  キーポリシーを元に戻した', flush=True)
         self.report.judge(label, code, out, truth, tool.EXIT_ATTENTION, {'長期キー': ALLOWED})
 
     def scenario_grant(self) -> None:
@@ -345,7 +370,7 @@ class E2E:
         self.report.judge(label, code, out, truth, tool.EXIT_ATTENTION, {'長期キー': ALLOWED})
 
     def run(self) -> bool:
-        self.create_key()
+        self.prepare_key()
         mfa_if_exists = {'BoolIfExists': {'aws:MultiFactorAuthPresent': 'true'}}
         by_alias = {'ForAnyValue:StringEquals': {'kms:ResourceAliases': [self.alias]}}
         steps: List[Tuple[str, Callable[[], None]]] = [
@@ -385,10 +410,29 @@ def retry(action: Callable[[], Any], code: str, timeout: int = 60) -> Any:
 # ---------------------------------------------------------------- 後片付け
 
 
-def cleanup(admin: Admin, run_id: Optional[str]) -> None:
-    """run_id のもの（None ならこのスクリプトが作ったものすべて）を消す。鍵は削除を予約する。"""
+def clean_key(admin: Admin, key_arn: str, prefix: str) -> None:
+    """鍵に残ったテスト用のグラントとキーポリシーの文を外す（既存の鍵を渡したときに、途中で止まった場合の分）。"""
+    grantees = f'user{IAM_PATH}{prefix}'
+    grants = admin.call('kms', 'list-grants', {'KeyId': key_arn}).get('Grants', [])
+    for grant in [g for g in grants if grantees in g.get('GranteePrincipal', '')]:
+        admin.call('kms', 'revoke-grant', {'KeyId': key_arn, 'GrantId': grant['GrantId']})
+        print(f'  - グラント {grant["GrantId"]}（{grant["GranteePrincipal"]}）')
+    policy = json.loads(admin.call('kms', 'get-key-policy', {'KeyId': key_arn, 'PolicyName': 'default'})['Policy'])
+    kept = [st for st in policy['Statement'] if st.get('Sid') != DIRECT_USER_SID]
+    if len(kept) != len(policy['Statement']):
+        admin.call('kms', 'put-key-policy', {
+            'KeyId': key_arn, 'PolicyName': 'default', 'Policy': json.dumps({**policy, 'Statement': kept}),
+        })
+        print(f'  - キーポリシーの文 {DIRECT_USER_SID}')
+
+
+def cleanup(admin: Admin, run_id: Optional[str], key_arn: Optional[str] = None) -> None:
+    """run_id のもの（None ならこのスクリプトが作ったものすべて）を消す。作った鍵だけ削除を予約する。"""
     prefix = f'{PREFIX}-{run_id}' if run_id else f'{PREFIX}-'
     print(f'\n後片付け（{prefix}*）', flush=True)
+    # ユーザーより先に外す（ユーザーを消すと、グラントの宛先が ARN で探せなくなることがある）
+    if key_arn:
+        clean_key(admin, key_arn, prefix)
     users = admin.call('iam', 'list-users', {'PathPrefix': IAM_PATH})['Users']
     for user in [u['UserName'] for u in users if u['UserName'].startswith(prefix)]:
         for serial in [d['SerialNumber'] for d in admin.call('iam', 'list-mfa-devices', {'UserName': user})['MFADevices']]:
@@ -405,9 +449,14 @@ def cleanup(admin: Admin, run_id: Optional[str]) -> None:
         print(f'  - 仮想 MFA デバイス {serial}')
     aliases = admin.call('kms', 'list-aliases', {})['Aliases']
     for alias in [a for a in aliases if a['AliasName'].startswith(f'alias/{prefix}')]:
-        if alias.get('TargetKeyId'):
-            admin.call('kms', 'schedule-key-deletion', {'KeyId': alias['TargetKeyId'], 'PendingWindowInDays': 7})
-            print(f'  - 鍵 {alias["TargetKeyId"]}（7日後に削除）')
+        target = alias.get('TargetKeyId')
+        if target:
+            tags = admin.call('kms', 'list-resource-tags', {'KeyId': target}).get('Tags', [])
+            if any(t['TagKey'] == CREATED_TAG for t in tags):
+                if key_arn is None:
+                    clean_key(admin, target, prefix)
+                admin.call('kms', 'schedule-key-deletion', {'KeyId': target, 'PendingWindowInDays': 7})
+                print(f'  - 鍵 {target}（このスクリプトが作った鍵。7日後に削除）')
         admin.call('kms', 'delete-alias', {'AliasName': alias['AliasName']})
         print(f'  - 別名 {alias["AliasName"]}')
 
@@ -419,34 +468,61 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='nsuite_kms_mfa.py を検証用の AWS アカウントで一通り動かす')
     parser.add_argument('--profile', required=True, help='検証用アカウントの管理者権限の profile')
     parser.add_argument('--account-id', required=True, help='検証用アカウントの ID。profile の接続先と違えば中止する')
-    parser.add_argument('--region', required=True, help='鍵を作るリージョン')
+    parser.add_argument('--key-arn', help='テストに使う既存の鍵（secp256k1 の署名用）の ARN。省略すると鍵を作る')
+    parser.add_argument('--region', help='鍵を作るリージョン（--key-arn を渡すときは ARN から取る）')
     parser.add_argument('--cleanup', action='store_true', help='テストはせず、このスクリプトが作って残ったものを消す')
     parser.add_argument('--keep', action='store_true', help='調査用に、作ったものを消さずに残す')
     parser.add_argument('--yes', action='store_true', help='確認を省略する')
     args = parser.parse_args()
 
-    admin = Admin(args.profile, args.region)
-    identity = admin.call('sts', 'get-caller-identity')
+    region = args.region
+    if args.key_arn:
+        try:
+            key_region, key_account = tool.parse_key_arn(args.key_arn)
+        except tool.UsageError as error:
+            parser.error(str(error))
+        if key_account != args.account_id:
+            parser.error(f'--key-arn のアカウント {key_account} が --account-id と違う')
+        if region and region != key_region:
+            parser.error(f'--region {region} が --key-arn のリージョン {key_region} と違う')
+        region = key_region
+    if not region:
+        parser.error('--key-arn か --region のどちらかが必要')
+
+    admin = Admin(args.profile, region)
+    try:
+        identity = admin.call('sts', 'get-caller-identity')
+    except tool.AwsError as error:
+        print(f'中止: profile {args.profile} で AWS に接続できません: {error}', file=sys.stderr)
+        return 2
     if identity['Account'] != args.account_id:
         print(f'中止: profile {args.profile} の接続先は {identity["Account"]}（指定は {args.account_id}）', file=sys.stderr)
         return 2
-    print(f'接続先: {identity["Account"]}（{identity["Arn"]}）、リージョン {args.region}')
+    print(f'接続先: {identity["Account"]}（{identity["Arn"]}）、リージョン {region}')
     if args.cleanup:
-        cleanup(admin, None)
+        cleanup(admin, None, args.key_arn)
         return 0
 
     run_id = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')
-    print(f'IAM ユーザー6人（{IAM_PATH}{PREFIX}-{run_id}-*）、secp256k1 の鍵1本、別名・グラント・仮想 MFA デバイスを作り、終わったら消します（鍵は7日後に削除）')
+    if args.key_arn:
+        key_plan = (f'既存の鍵 {args.key_arn} に、別名とグラントを足し、キーポリシーに一時的に1文足します'
+                    '（終わったら元に戻します。鍵は消しません。テスト中はこの鍵を使う他の処理に注意）')
+    else:
+        key_plan = 'secp256k1 の鍵を1本作ります（終わったら7日後の削除を予約します）'
+    print(f'IAM ユーザー6人（{IAM_PATH}{PREFIX}-{run_id}-*）と仮想 MFA デバイスを作り、終わったら消します。{key_plan}')
     if not args.yes and input('続けますか [y/N]: ').strip().lower() not in ('y', 'yes'):
         return 1
-    e2e = E2E(admin, identity['Account'], run_id)
+    e2e = E2E(admin, identity['Account'], run_id, args.key_arn)
     try:
         ok = e2e.run()
+    except tool.UsageError as error:
+        print(f'中止: {error}', file=sys.stderr)
+        ok = False
     finally:
         if args.keep:
             print(f'\n--keep のため残しています。消すときは --cleanup で実行してください（run_id={run_id}）')
         else:
-            cleanup(admin, run_id)
+            cleanup(admin, run_id, e2e.key_arn or None)
     print('\nすべて想定どおり' if ok else '\n想定と違う結果があります（上の ✗）')
     return 0 if ok else 1
 
