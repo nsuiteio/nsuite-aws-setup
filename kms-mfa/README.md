@@ -144,6 +144,16 @@ AWS には接続しない。
 
 CI は CloudShell と同じ Python 3.9 と 3.13 で実行し、分岐のカバレッジが 90% を下回ったら失敗にする。
 
+### 検証用の AWS アカウントで一通り確かめる（手元で実行）
+
+```bash
+python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> --account-id <12桁> --region ap-northeast-1
+```
+
+- 検証用アカウントの管理者権限で実行する。profile の接続先が `--account-id` と違えば中止する。**本番や顧客のアカウントでは実行しない**
+- 鍵を1本・IAM ユーザーを6人作り、MFA なしの経路が残る設定（MFA 条件なし、`BoolIfExists`、キーポリシーでの直接許可、グラント、別名の条件）と `onboard` で発行した署名者について、`check` の判定と実際の `kms:Sign` の結果を照合する。MFA ありの署名は、仮想 MFA デバイスの種からコードを計算して行う
+- 所要時間は5〜10分（IAM とグラントの反映を待つため）。終わったら作ったものを消し、鍵は7日後の削除を予約する。途中で止まって残ったものは `--cleanup` を付けて実行すると消える
+
 ### リリース
 
 1. `nsuite_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nsuite_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
