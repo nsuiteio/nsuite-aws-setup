@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""N Wallet の AWS KMS（アクセスキー方式）の MFA 設定を、インフラ担当が検証・発行するためのツール。
+"""N Suite の AWS KMS 署名（アクセスキー方式）の MFA 設定を、インフラ担当が検証・発行するためのツール。
 
 AWS CloudShell にこのファイルをアップロードして、そのまま実行できる（Python 3.9 以上と AWS CLI v2 だけを使う）。
 使い方は同じフォルダの README.md を参照。
 
-  python3 nwallet_kms_mfa.py check --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN>
-  python3 nwallet_kms_mfa.py onboard --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
-  python3 nwallet_kms_mfa.py extend-registration --user <IAM ユーザー名> --hours 1
+  python3 nsuite_kms_mfa.py check --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN>
+  python3 nsuite_kms_mfa.py onboard --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
+  python3 nsuite_kms_mfa.py extend-registration --user <IAM ユーザー名> --hours 1
 
 終了コード: 0 = 問題なし / 1 = 注意あり・中止した / 2 = 引数の誤り・AWS の呼び出しの失敗
 """
@@ -24,17 +24,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 VERSION = '1.0.0'
-KMS_POLICY_NAME = 'NWalletKmsSign'
-REGISTRATION_POLICY_NAME = 'NWalletMfaRegistration'
-# N Wallet は一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
+KMS_POLICY_NAME = 'NsuiteKmsSign'
+REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
+# N Suite のウォレットは一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
 MFA_MAX_AGE_SECONDS = 3600
 MAX_REGISTRATION_HOURS = 72
-# N Wallet が呼ぶ KMS の操作。N Wallet（nst-wallet の lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）で
+# N Suite のウォレットが呼ぶ KMS の操作。N Suite のウォレット（nst-wallet の lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）で
 # 呼ぶ操作が変わったら、ここも合わせる
-NWALLET_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
+NSUITE_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
 # 鍵を限定できない一覧の操作。ListAliases は「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
 # （nst-wallet の lib/offscreen/kmsCandidateScan.ts。失敗しても画面は出るが、エイリアス名が出なくなる）
-NWALLET_LIST_ACTIONS = ['kms:ListAliases', 'kms:ListKeys']
+NSUITE_LIST_ACTIONS = ['kms:ListAliases', 'kms:ListKeys']
 # MFA なしで許されると署名の MFA を迂回できる操作。グラント経由の利用には IAM の MFA 条件が掛からないため、
 # 自分にグラントを作れる（CreateGrant）・キーポリシーを書き換えられる（PutKeyPolicy）のも抜け道になる
 BYPASS_ACTIONS = ['kms:Sign', 'kms:CreateGrant', 'kms:PutKeyPolicy']
@@ -141,16 +141,16 @@ def build_kms_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
         'Version': '2012-10-17',
         'Statement': [
             {
-                'Sid': 'NWalletListKeysAndAliases',
+                'Sid': 'NsuiteListKeysAndAliases',
                 'Effect': 'Allow',
-                'Action': list(NWALLET_LIST_ACTIONS),
+                'Action': list(NSUITE_LIST_ACTIONS),
                 'Resource': '*',
                 'Condition': mfa_condition(),
             },
             {
-                'Sid': 'NWalletUseKeys',
+                'Sid': 'NsuiteUseKeys',
                 'Effect': 'Allow',
-                'Action': list(NWALLET_KEY_ACTIONS),
+                'Action': list(NSUITE_KEY_ACTIONS),
                 'Resource': list(key_arns),
                 'Condition': mfa_condition(),
             },
@@ -529,7 +529,7 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
         '\n※ simulate-principal-policy はユーザー・グループのポリシーとアクセス許可の境界を評価します。'
         'キーポリシーとグラントは上の「!」で別に確かめています。'
         'iam:PutUserPolicy や sts:AssumeRole など IAM 全般の権限昇格は確かめていません。'
-        '最終的な確認は、N Wallet の「N Cloud Key 管理」の警告（DryRun の署名）で行えます。'
+        '最終的な確認は、N Suite のウォレットの「N Cloud Key 管理」の警告（DryRun の署名）で行えます。'
     )
     return EXIT_ATTENTION if attention else EXIT_OK
 
@@ -543,7 +543,7 @@ def validate_signing_key(aws: AwsCli, key_arn: str) -> None:
     spec = metadata.get('KeySpec') or metadata.get('CustomerMasterKeySpec')
     if metadata.get('KeyUsage') != REQUIRED_KEY_USAGE or spec != REQUIRED_KEY_SPEC:
         raise UsageError(
-            f'{key_arn} は N Wallet で使えない鍵です（{REQUIRED_KEY_USAGE} / {REQUIRED_KEY_SPEC} が必要。'
+            f'{key_arn} は N Suite で使えない鍵です（{REQUIRED_KEY_USAGE} / {REQUIRED_KEY_SPEC} が必要。'
             f'実際は {metadata.get("KeyUsage")} / {spec}）'
         )
     if metadata.get('KeyState') != 'Enabled':
@@ -607,7 +607,7 @@ def put_policy(aws: AwsCli, user_name: str, policy_name: str, policy: Dict[str, 
 
 def _key_arns_of(policy: Dict[str, Any]) -> List[str]:
     for statement in _as_list(policy.get('Statement')):
-        if statement.get('Sid') == 'NWalletUseKeys':
+        if statement.get('Sid') == 'NsuiteUseKeys':
             return [str(arn) for arn in _as_list(statement.get('Resource'))]
     return []
 
@@ -631,7 +631,7 @@ def plan_registration_policy(
 ) -> Tuple[Optional[str], List[str]]:
     """登録用ポリシーの計画を立て、(本人に伝える期限, 案内) を返す。MFA デバイスがあれば QR 登録はできないので付けない。"""
     if exists and list_mfa_devices(aws, user_name):
-        return None, ['この IAM ユーザーには MFA デバイスがあるため、登録用ポリシーは付けません。N Wallet では「ARN を入力」で設定します']
+        return None, ['この IAM ユーザーには MFA デバイスがあるため、登録用ポリシーは付けません。N Suite のウォレットでは「ARN を入力」で設定します']
     current = get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME) if exists else None
     current_deadline = registration_deadline_of(current) if current else None
     if current_deadline and parse_deadline(current_deadline) > now:
@@ -671,15 +671,15 @@ def print_handoff(user_name: str, deadline: Optional[str], access_key: Optional[
         print(f'  シークレットアクセスキー: {access_key["SecretAccessKey"]}')
     print(f'\nIAM ユーザー: {user_name}')
     if deadline:
-        print(f'MFA の登録期限: {format_jst(deadline)}（この時刻までに N Wallet で登録してください）')
+        print(f'MFA の登録期限: {format_jst(deadline)}（この時刻までに N Suite のウォレットで登録してください）')
         print(
-            '\n1. N Wallet の初期設定（または「N Cloud Key 管理」の追加）でアクセスキーを入力する\n'
+            '\n1. N Suite のウォレットの初期設定（または「N Cloud Key 管理」の追加）でアクセスキーを入力する\n'
             '2. MFA は「新しく登録する（QR コード）」のまま「登録」する\n'
             '3. 表示された QR コードを自分のスマホの認証アプリで読み取り、連続した2つのコードを入力する'
         )
     else:
         print(
-            '\n1. N Wallet の初期設定（または「N Cloud Key 管理」の追加）でアクセスキーを入力する\n'
+            '\n1. N Suite のウォレットの初期設定（または「N Cloud Key 管理」の追加）でアクセスキーを入力する\n'
             '2. MFA は「ほかの PC・ブラウザで使っている（ARN を入力）」を選び、MFA デバイスの ARN とコードを入力する'
         )
     print(
@@ -751,8 +751,8 @@ def run_extend_registration(aws: AwsCli, args: argparse.Namespace, now: datetime
         raise UsageError(f'IAM ユーザー {args.user} が見つかりません')
     if list_mfa_devices(aws, args.user):
         print(
-            f'{args.user} には MFA デバイスがあります。2台目以降は N Wallet の QR コードでは登録できないため、期限を延ばしません。'
-            'IAM コンソールで登録し、N Wallet では「ARN を入力」で設定してください'
+            f'{args.user} には MFA デバイスがあります。2台目以降は N Suite のウォレットの QR コードでは登録できないため、期限を延ばしません。'
+            'IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定してください'
         )
         return EXIT_ATTENTION
     description = f'{REGISTRATION_POLICY_NAME} の期限を {format_jst(deadline)}（{deadline}）にする'
@@ -771,8 +771,8 @@ def run_extend_registration(aws: AwsCli, args: argparse.Namespace, now: datetime
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description='N Wallet の AWS KMS の MFA 設定を検証・発行する')
-    parser.add_argument('--version', action='version', version=f'nwallet_kms_mfa.py {VERSION}')
+    parser = argparse.ArgumentParser(description='N Suite の AWS KMS 署名の MFA 設定を検証・発行する')
+    parser.add_argument('--version', action='version', version=f'nsuite_kms_mfa.py {VERSION}')
     parser.add_argument('--profile', help='aws CLI のプロファイル（CloudShell では不要）')
     sub = parser.add_subparsers(dest='command', required=True)
 

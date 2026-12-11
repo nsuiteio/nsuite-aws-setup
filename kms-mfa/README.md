@@ -1,10 +1,10 @@
 # KMS MFA 設定ツール（インフラ担当向け）
 
-N Wallet の AWS KMS（アクセスキー方式）で、署名に MFA を必須にする設定を、発行・確認するためのスクリプト。
+N Suite の AWS KMS 署名（アクセスキー方式）で、署名に MFA を必須にする設定を、発行・確認するためのスクリプト。
 
-N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリの6桁のコードで STS `GetSessionToken` を呼び、1時間有効な一時認証情報で KMS に署名する。KMS の許可に MFA の条件を付ければ、**アクセスキーが単体で流出しても署名できなくなる**。ただし条件が1つ抜けているだけで MFA は意味がなくなるため、このツールで設定と確認を行う。
+N Suite のウォレットは、MFA を設定した鍵ではアクセスキーと認証アプリの6桁のコードで STS `GetSessionToken` を呼び、1時間有効な一時認証情報で KMS に署名する。KMS の許可に MFA の条件を付ければ、**アクセスキーが単体で流出しても署名できなくなる**。ただし条件が1つ抜けているだけで MFA は意味がなくなるため、このツールで設定と確認を行う。
 
-- `nwallet_kms_mfa.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない（AWS CloudShell にはどちらも入っている）
+- `nsuite_kms_mfa.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない（AWS CloudShell にはどちらも入っている）
 - 変更を伴うコマンドは `--dry-run` で、作るもの・変えるものを先に表示できる
 - 何度流しても同じ結果になる。既にあるものは作り直さず「変更なし」と表示する
 
@@ -15,30 +15,30 @@ N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリ�
 
    ```bash
    TAG=kms-mfa-v1.0.0
-   curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nwallet_kms_mfa.py"
+   curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
 3. **実行する前に、ファイルが公開されているものと同じか確かめる**。手元のファイルの値が、下の「公開している SHA-256」の表の値と一致しなければ、実行せずに中止する
 
    ```bash
-   sha256sum nwallet_kms_mfa.py
+   sha256sum nsuite_kms_mfa.py
    ```
 
    表の値は、Release の添付ファイルとは別にこのリポジトリの `main` に置いている。Release の添付ファイルだけが差し替えられても、この照合で気付ける（GitHub が Release に付ける `digest` は添付ファイルと一緒に変わるので、照合には使わない）
 
 ### 公開している SHA-256
 
-| タグ | `nwallet_kms_mfa.py` の SHA-256 |
+| タグ | `nsuite_kms_mfa.py` の SHA-256 |
 |---|---|
-| `kms-mfa-v1.0.0` | `9b6164083cabe0da77ff5e0f1eacb61c61559d5a00c998aa09beadc54f62af12` |
+| `kms-mfa-v1.0.0` | `14fdef1e5b7930c255bbc1478ab84a191310ecee41744f68aa2b1e63c18623eb` |
 
-4. 版を確かめる: `python3 nwallet_kms_mfa.py --version`
+4. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
 
 インターネットに出られない環境では、取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置いてもよい（その場合も手順3で確かめる）。CloudShell 以外で使う場合は、`--profile <プロファイル名>` を付ける（サブコマンドの前に書く）。
 
 ## MFA の条件
 
-署名者の KMS の許可には、次の条件を付ける（`onboard` が付ける `NWalletKmsSign` にも入っている）。
+署名者の KMS の許可には、次の条件を付ける（`onboard` が付ける `NsuiteKmsSign` にも入っている）。
 
 ```json
 "Condition": {
@@ -47,15 +47,15 @@ N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリ�
 }
 ```
 
-- `aws:MultiFactorAuthAge` は **3600 以上**にする。N Wallet は一時認証情報を1時間で取得するため、短くすると途中で署名が拒否される
+- `aws:MultiFactorAuthAge` は **3600 以上**にする。N Suite のウォレットは一時認証情報を1時間で取得するため、短くすると途中で署名が拒否される
 - `Bool` を使う。`BoolIfExists` は、長期のアクセスキー（MFA のキーが無いリクエスト）を素通りさせる
-- MFA を強制する Deny ポリシーを使う場合は、`sts:GetSessionToken` を除外する（除外しないと N Wallet が一時認証情報を取得できない）
+- MFA を強制する Deny ポリシーを使う場合は、`sts:GetSessionToken` を除外する（除外しないと N Suite のウォレットが一時認証情報を取得できない）
 
-**既に使っている署名者に条件を付けるときは、順番を守る。** 先に条件を付けると、MFA を設定していない N Wallet では署名もアドレスの取得もできなくなる。
+**既に使っている署名者に条件を付けるときは、順番を守る。** 先に条件を付けると、MFA を設定していない N Suite のウォレットでは署名もアドレスの取得もできなくなる。
 
-1. N Wallet を MFA 対応版に更新する
-2. 署名者が N Wallet で MFA を設定する（QR コードで登録するなら、`extend-registration` で登録用ポリシーを付ける）
-3. N Wallet の「N Cloud Key 管理」で、各鍵に「MFA 設定済み」と出ていることを確かめる
+1. N Suite のウォレットを MFA 対応版に更新する
+2. 署名者が N Suite のウォレットで MFA を設定する（QR コードで登録するなら、`extend-registration` で登録用ポリシーを付ける）
+3. N Suite のウォレットの「N Cloud Key 管理」で、各鍵に「MFA 設定済み」と出ていることを確かめる
 4. KMS の許可に上の条件を付ける
 5. `check` で、MFA なしで署名できる経路が残っていないか確かめる
 
@@ -66,7 +66,7 @@ N Wallet は、MFA を設定した鍵ではアクセスキーと認証アプリ�
 ### `check`: MFA が効いているか確かめる（読み取り専用）
 
 ```bash
-python3 nwallet_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-arn <KMS 鍵の ARN>
+python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-arn <KMS 鍵の ARN>
 ```
 
 - IAM のポリシーシミュレーター（`simulate-principal-policy`）で、次の3つの状態の判定を並べて表示する
@@ -99,9 +99,9 @@ python3 nwallet_kms_mfa.py check --user <署名者の IAM ユーザー名> --key
 
 ```bash
 # 先に作るものを確かめる
-python3 nwallet_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nwallet_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --registration-hours 1
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --registration-hours 1
 ```
 
 次の4つを、無いものだけ作る。
@@ -109,19 +109,19 @@ python3 nwallet_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵�
 | 作るもの | 内容 |
 |---|---|
 | IAM ユーザー | `--path /部署/` でパス付きにできる |
-| インラインポリシー `NWalletKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
-| インラインポリシー `NWalletMfaRegistration` | MFA 登録用。期限は今から `--registration-hours` 時間後（UTC に換算して書く）。パス付きのユーザーにも一致するように、ユーザーの ARN をそのまま書く。MFA デバイスが既にあるユーザーには付けない |
+| インラインポリシー `NsuiteKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
+| インラインポリシー `NsuiteMfaRegistration` | MFA 登録用。期限は今から `--registration-hours` 時間後（UTC に換算して書く）。パス付きのユーザーにも一致するように、ユーザーの ARN をそのまま書く。MFA デバイスが既にあるユーザーには付けない |
 | アクセスキー | ユーザーにアクセスキーが1本も無いときだけ作る。シークレットは最後に1回だけ表示する。既にあるアクセスキーのシークレットは AWS から取り出せないので、本人に渡したものが分からなければ `aws iam delete-access-key` で削除してから実行し直す |
 
-最後に、署名者に渡す内容（アクセスキー、MFA の登録期限、N Wallet での登録手順、別の PC で使う手順）を表示する。**アクセスキーはメールやチャットに貼らず、別の経路で渡す。**
+最後に、署名者に渡す内容（アクセスキー、MFA の登録期限、N Suite のウォレットでの登録手順、別の PC で使う手順）を表示する。**アクセスキーはメールやチャットに貼らず、別の経路で渡す。**
 
 ### `extend-registration`: MFA 登録の期限を延ばす
 
 ```bash
-python3 nwallet_kms_mfa.py extend-registration --user <ユーザー名> --hours 1
+python3 nsuite_kms_mfa.py extend-registration --user <ユーザー名> --hours 1
 ```
 
-`NWalletMfaRegistration` の期限を、今から `--hours` 時間後に書き換える。ユーザーに MFA デバイスが既にある場合は、QR コードでは登録できないので延ばさない（IAM コンソールで登録し、N Wallet では「ARN を入力」で設定する）。
+`NsuiteMfaRegistration` の期限を、今から `--hours` 時間後に書き換える。ユーザーに MFA デバイスが既にある場合は、QR コードでは登録できないので延ばさない（IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定する）。
 
 ## 実行に必要な権限
 
@@ -141,6 +141,6 @@ AWS には接続せず、aws CLI の呼び出しを差し替えてテストす�
 
 ### リリース
 
-1. `nwallet_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nwallet_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
+1. `nsuite_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nsuite_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
 2. `main` で `kms-mfa-v<VERSION>` のタグを付けて push する（例: `git tag kms-mfa-v1.0.0 && git push origin kms-mfa-v1.0.0`）
-3. ワークフロー `kms-mfa-release` がテストを通し、タグと `VERSION` が一致することを確かめてから、Release に `nwallet_kms_mfa.py` を添付する
+3. ワークフロー `kms-mfa-release` がテストを通し、タグと `VERSION` が一致することを確かめてから、Release に `nsuite_kms_mfa.py` を添付する
