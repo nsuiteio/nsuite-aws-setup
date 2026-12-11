@@ -20,8 +20,13 @@ jobs:
         with:
           python-version: '3.9'
 
+      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない
       - name: Run tests
-        run: python -m unittest discover -s kms-mfa -v
+        env:
+          KMS_MFA_REQUIRE_AWS_CLI: '1'
+        run: |
+          aws --version
+          python -m unittest discover -s kms-mfa -v
 
       # 顧客は Release の添付ファイルを実行するので、main にマージ済みのコミットからしか出さない
       - name: Check the tag is on main

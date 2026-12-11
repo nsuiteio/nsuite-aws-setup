@@ -137,7 +137,12 @@ python3 nsuite_kms_mfa.py extend-registration --user <ユーザー名> --hours 1
 python3 -m unittest discover -s kms-mfa
 ```
 
-AWS には接続せず、aws CLI の呼び出しを差し替えてテストする。CI は CloudShell と同じ Python 3.9 で実行する。
+AWS には接続しない。
+
+- `test_nsuite_kms_mfa.py`: aws CLI の呼び出しを差し替えて、ツールの判定と表示を確かめる
+- `test_cli_contract.py`: 上のテストでツールが送った引数を、本物の aws CLI に通してパラメータ名と型を確かめる。aws CLI は接続の前に引数を検証するので、接続できない宛先に向けて呼ぶ。aws CLI が無ければ skip する（CI では `KMS_MFA_REQUIRE_AWS_CLI=1` を付けて失敗にする）
+
+CI は CloudShell と同じ Python 3.9 と 3.13 で実行し、分岐のカバレッジが 90% を下回ったら失敗にする。
 
 ### リリース
 

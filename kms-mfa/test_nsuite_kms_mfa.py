@@ -1,6 +1,6 @@
 """nsuite_kms_mfa.py のテスト。AWS には接続せず、aws CLI の呼び出しを FakeAws に差し替える。
 
-実行: python3 -m unittest discover -s tools/kms-mfa
+実行: python3 -m unittest discover -s kms-mfa
 """
 
 from __future__ import annotations

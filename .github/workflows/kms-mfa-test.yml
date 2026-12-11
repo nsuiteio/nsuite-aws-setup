@@ -17,13 +17,29 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04 # ubuntu-latest（26.04）には CloudShell と同じ Python 3.9 が無い
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 は AWS CloudShell（Amazon Linux 2023）と同じ版。3.13 は CloudShell の Python が上がったときに備える
+        python-version: ['3.9', '3.13']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # AWS CloudShell（Amazon Linux 2023）と同じ版で確かめる
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: '3.9'
+          python-version: ${{ matrix.python-version }}
 
+      # coverage は CI でだけ使う（ツール本体はインストール不要のまま）
+      - name: Install coverage
+        run: python -m pip install 'coverage==7.6.1'
+
+      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない
       - name: Run tests
-        run: python -m unittest discover -s kms-mfa -v
+        env:
+          KMS_MFA_REQUIRE_AWS_CLI: '1'
+        run: |
+          aws --version
+          python -m coverage run --branch --include='kms-mfa/nsuite_kms_mfa.py' -m unittest discover -s kms-mfa -v
+
+      - name: Coverage
+        run: python -m coverage report -m --fail-under=90
