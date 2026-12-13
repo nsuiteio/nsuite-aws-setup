@@ -163,5 +163,7 @@ python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> -
 ### リリース
 
 1. `nsuite_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nsuite_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
-2. `main` で `kms-mfa-v<VERSION>` のタグを付けて push する（例: `git tag kms-mfa-v1.0.0 && git push origin kms-mfa-v1.0.0`）
-3. ワークフロー `kms-mfa-release` がテストを通し、タグと `VERSION` が一致することを確かめてから、Release に `nsuite_kms_mfa.py` を添付する
+2. GitHub の Actions で、ワークフロー `kms-mfa-release` を「Run workflow」から実行する。ブランチは `main` のまま、`version` に `VERSION` と同じ値（例: `1.0.0`）を入れる
+3. ワークフローがテストを通し、入力と `VERSION` が一致すること・同じ版のタグがまだ無いことを確かめてから、タグ `kms-mfa-v<VERSION>` を付けて Release を作り、`nsuite_kms_mfa.py` を添付する。最後に、添付したファイルを取得し直して SHA-256 が `main` のファイルと一致することを確かめる
+
+タグは手で付けない（付けてもワークフローは動かない。付けた後に実行すると「既にある」で止まる）。リポジトリが非公開の間は、Release の添付ファイルもリポジトリに入れる人しか取得できない
