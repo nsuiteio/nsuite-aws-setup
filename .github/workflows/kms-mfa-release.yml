@@ -1,28 +1,9 @@
 name: リリース
 
-# Actions の画面には、ワークフロー全体の説明を書く欄が無い。
-# 何が起きるかは「Run workflow」の入力欄の説明（description）に書いて、実行前に読めるようにする
-run-name: リリース kms-mfa v${{ inputs.version }}
-
+# Actions の「Run workflow」から、ブランチ（main）を選んで実行する。
+# 版は kms-mfa/nsuite_kms_mfa.py の VERSION から読み、タグ kms-mfa-v<VERSION> を付けて Release を作る
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: >-
-          出す版（kms-mfa/nsuite_kms_mfa.py の VERSION と同じ値。例: 1.0.0）。
-          実行すると、main の kms-mfa/nsuite_kms_mfa.py をテストし、
-          タグ kms-mfa-v<版> を付けて Release を作り、そのファイルを添付します。
-          README の「公開している SHA-256」の表にその版の行が無い、
-          VERSION と合わない、同じ版のタグが既にある、のどれかなら何も作らずに止まります
-        required: true
-        type: string
-      confirm:
-        description: >-
-          作った Release とタグは、同じ版で出し直せません（README の SHA-256 と食い違うため）。
-          main のファイルをこの版として出してよければチェック
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -35,29 +16,13 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04 # ubuntu-latest（26.04）には CloudShell と同じ Python 3.9 が無い
-    env:
-      VERSION: ${{ inputs.version }}
-      TAG: kms-mfa-v${{ inputs.version }}
     steps:
-      - name: Check the confirmation
-        if: ${{ !inputs.confirm }}
-        run: |
-          echo "「出してよければチェック」にチェックを付けて実行してください" >&2
-          exit 1
-
       # 顧客は Release の添付ファイルを実行するので、main からしか出さない
       - name: Check the branch is main
         if: github.ref != 'refs/heads/main'
         run: |
           echo "main で実行してください（いま: ${GITHUB_REF}）" >&2
           exit 1
-
-      - name: Check the version format
-        run: |
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "版は 1.0.0 の形で入力してください（入力: ${VERSION}）" >&2
-            exit 1
-          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -66,7 +31,7 @@ jobs:
           python-version: '3.9'
 
       # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない。
-      # README の「公開している SHA-256」の表にこの版の行が無ければ、ここで失敗する
+      # README の「公開している SHA-256」の表に VERSION の行が無ければ、ここで失敗する
       - name: Run tests
         env:
           KMS_MFA_REQUIRE_AWS_CLI: '1'
@@ -74,14 +39,17 @@ jobs:
           aws --version
           python -m unittest discover -s kms-mfa -v
 
-      - name: Check the input matches VERSION
+      # 以降のステップで使う版とタグを、VERSION から決める
+      - name: Read VERSION
         run: |
-          actual="$(python kms-mfa/nsuite_kms_mfa.py --version)"
-          expected="nsuite_kms_mfa.py ${VERSION}"
-          if [ "$actual" != "$expected" ]; then
-            echo "入力した版 ${VERSION} と VERSION（${actual}）が一致しません" >&2
+          version="$(python kms-mfa/nsuite_kms_mfa.py --version | cut -d' ' -f2)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "VERSION を読み取れませんでした（${version}）" >&2
             exit 1
           fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "TAG=kms-mfa-v${version}" >> "$GITHUB_ENV"
+          echo "出す版: ${version}"
 
       # 公開済みの版を別の中身で出し直さない（README の表の値と食い違うため）
       - name: Check the tag does not exist
