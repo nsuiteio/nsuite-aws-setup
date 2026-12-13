@@ -20,7 +20,6 @@ import json
 import re
 import subprocess
 import sys
-import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
@@ -555,22 +554,28 @@ def _decision_label(decision: Optional[str]) -> str:
     )
 
 
-def _pad(text: str, width: int) -> str:
-    """端末の表示幅（全角は2マス）で width マスになるまで右を空白で埋める。"""
-    shown = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
-    return text + ' ' * max(width - shown, 0)
+# 全角スペース。判定の表は、各列の手前にある半角と全角の数を全行でそろえる。
+# CloudShell の端末は全角を2マスちょうどで描かないため、表示幅で埋めても列がずれる
+WIDE_SPACE = '\u3000'
+
+
+def _wide_cell(text: str, chars: int) -> str:
+    """全角だけの text を、全角スペースで chars 文字になるまで埋める。"""
+    return text + WIDE_SPACE * max(chars - len(text), 0)
 
 
 def print_decision_table(key_arn: str, columns: Sequence[Tuple[str, Decisions]]) -> None:
     """simulate の判定の表。columns が2つ以上なら（いま／適用後）、操作ごとに行を並べる。"""
-    width = 8 if len(columns) > 1 else 0
-    # 幅は端末のマス数。判定で最も長い「拒否（明示）」が12マス、見出し「MFA なしのセッション」が20マス
-    print(f'  {_pad("操作", 18)}{_pad("", width)}{_pad("長期キー", 16)}{_pad("MFA なしのセッション", 24)}MFA あり（1時間以内）')
+    labeled = len(columns) > 1
+    # 見出しも全角だけにする（判定の「拒否（明示）」と同じ全角6文字に埋める）
+    titles = [_wide_cell('長期キー', 6), _wide_cell('ＭＦＡなし', 6), 'ＭＦＡあり（1時間以内）']
+    print('  ' + ' ' * 18 + (WIDE_SPACE * 3 + '  ' if labeled else '') + '  '.join(titles))
     for action in CHECK_ACTIONS:
         for index, (label, decisions) in enumerate(columns):
-            labels = [_decision_label(decisions[state].get((key_arn, action))) for state in MFA_STATES]
+            cells = [_wide_cell(_decision_label(decisions[state].get((key_arn, action))), 6) for state in MFA_STATES]
             name = action if index == 0 else ''
-            print(f'  {_pad(name, 18)}{_pad(label, width)}{_pad(labels[0], 16)}{_pad(labels[1], 24)}{labels[2]}')
+            row_label = _wide_cell(label, 3) + '  ' if labeled else ''
+            print(f'  {name:<18}{row_label}' + '  '.join(cells).rstrip(WIDE_SPACE))
 
 
 def print_key_side(side: KeySide, decisions: Decisions, key_arn: str) -> bool:

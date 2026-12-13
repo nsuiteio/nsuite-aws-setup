@@ -30,7 +30,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 
 | タグ | `nsuite_kms_mfa.py` の SHA-256 |
 |---|---|
-| `kms-mfa-v1.0.0` | `7540e5d13c86ac33daa49d345160256863072ec92c9f32cf38ee2a4b32c7efe5` |
+| `kms-mfa-v1.0.0` | `f334a3d551102770184cec44380ce2ddb2ac3302aac0ff0855d931bf7bcc13cc` |
 
 4. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
 
@@ -91,8 +91,8 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 - IAM のポリシーシミュレーター（`simulate-principal-policy`）で、次の3つの状態の判定を並べて表示する
   - **長期キー**: MFA のコンテキストキー自体を渡さない（長期のアクセスキーで呼んだときと同じ）
-  - **MFA なしのセッション**: `aws:MultiFactorAuthPresent=false`（MFA なしで `GetSessionToken` した一時認証情報と同じ）
-  - **MFA あり**: `aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge=3600`
+  - **ＭＦＡなし**（MFA なしのセッション）: `aws:MultiFactorAuthPresent=false`（MFA なしで `GetSessionToken` した一時認証情報と同じ）
+  - **ＭＦＡあり**: `aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge=3600`
 - 判定する操作は `kms:Sign`・`kms:GetPublicKey` と、MFA を迂回できる `kms:CreateGrant`（自分に Sign のグラントを作れる）・`kms:PutKeyPolicy`（キーポリシーを書き換えられる）。グラント経由の利用には IAM の許可の MFA 条件が掛からないため、この2つも MFA なしで許可されていれば注意にする
 - MFA なしで署名できるときは、`require-mfa` のコマンドを表示する
 - simulate では判定しきれない次の2つも読み、MFA なしの経路があれば `!` で示す
@@ -110,11 +110,11 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ```
 鍵: arn:aws:kms:ap-northeast-1:123456789012:key/...
-  操作              長期キー        MFA なしのセッション    MFA あり（1時間以内）
-  kms:Sign          拒否（暗黙）    拒否（暗黙）            許可
-  kms:GetPublicKey  拒否（暗黙）    拒否（暗黙）            許可
-  kms:CreateGrant   拒否（暗黙）    拒否（暗黙）            拒否（暗黙）
-  kms:PutKeyPolicy  拒否（暗黙）    拒否（暗黙）            拒否（暗黙）
+                    長期キー　　  ＭＦＡなし　  ＭＦＡあり（1時間以内）
+  kms:Sign          拒否（暗黙）  拒否（暗黙）  許可
+  kms:GetPublicKey  拒否（暗黙）  拒否（暗黙）  許可
+  kms:CreateGrant   拒否（暗黙）  拒否（暗黙）  拒否（暗黙）
+  kms:PutKeyPolicy  拒否（暗黙）  拒否（暗黙）  拒否（暗黙）
   ✓ IAM: MFA なしは拒否、MFA ありは許可
 ```
 
@@ -189,9 +189,9 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 
 ```
 鍵: arn:aws:kms:ap-northeast-1:123456789012:key/...
-  操作                      長期キー        MFA なしのセッション    MFA あり（1時間以内）
-  kms:Sign          いま    許可            許可                    許可
-                    適用後  拒否（明示）    拒否（明示）            許可
+                    　　　  長期キー　　  ＭＦＡなし　  ＭＦＡあり（1時間以内）
+  kms:Sign          いま　  許可　　　　  許可　　　　  許可
+                    適用後  拒否（明示）  拒否（明示）  許可
   ...
 
 実行内容:（--dry-run のため変更しません）

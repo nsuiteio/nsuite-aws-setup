@@ -1270,15 +1270,20 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
-def display_offsets(line: str) -> List[int]:
-    """2つ以上の空白で区切った各セルが、端末で何マス目から始まるか（全角は2マス）。"""
+def column_prefixes(line: str) -> List[Tuple[int, int]]:
+    """2つ以上の空白で区切った各セルの手前にある（半角の数, 全角の数）。全角スペースは全角に数える。
+
+    全角の描画幅は端末によって違う（CloudShell は2マスちょうどではない）ので、
+    両方の数がそろっていれば、どの端末でも列の開始位置がそろう。
+    """
     import re
     import unicodedata
 
-    def width(text: str) -> int:
-        return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+    def counts(text: str) -> Tuple[int, int]:
+        wide = sum(1 for c in text if unicodedata.east_asian_width(c) in 'WF')
+        return (len(text) - wide, wide)
 
-    return [width(line[:m.start()]) for m in re.finditer(r'(?<=  )\S|^\S', line)]
+    return [counts(line[:m.start()]) for m in re.finditer(r'(?<=  )[^ ]', line)]
 
 
 class DecisionTableTest(unittest.TestCase):
@@ -1295,16 +1300,16 @@ class DecisionTableTest(unittest.TestCase):
 
     def test_全角の判定が混ざっても列の開始位置が端末上でそろう(self) -> None:
         lines = self.table([('いま', self.decisions('allowed')), ('適用後', self.decisions('explicitDeny'))])
-        header = display_offsets(lines[0])
+        header = column_prefixes(lines[0])[-3:]
         for line in lines[1:]:
-            # 判定の3列（長期キー・MFA なし・MFA あり）が、見出しと同じマスから始まることを確かめる
-            self.assertEqual(display_offsets(line)[-3:], header[-3:], line)
+            # 判定の3列（長期キー・MFA なし・MFA あり）の手前の文字の構成が、見出しと同じことを確かめる
+            self.assertEqual(column_prefixes(line)[-3:], header, line)
 
     def test_列が1つでも列の開始位置がそろう(self) -> None:
         lines = self.table([('', self.decisions('implicitDeny'))])
-        header = display_offsets(lines[0])
+        header = column_prefixes(lines[0])[-3:]
         for line in lines[1:]:
-            self.assertEqual(display_offsets(line), header, line)
+            self.assertEqual(column_prefixes(line)[-3:], header, line)
 
 
 class AwsCliTest(unittest.TestCase):
