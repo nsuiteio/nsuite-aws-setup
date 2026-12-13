@@ -1,13 +1,28 @@
-name: kms-mfa-release
+name: リリース
 
-# Actions の「Run workflow」から手で実行する。タグは Release を作るときにこのワークフローが付ける
+# Actions の画面には、ワークフロー全体の説明を書く欄が無い。
+# 何が起きるかは「Run workflow」の入力欄の説明（description）に書いて、実行前に読めるようにする
+run-name: リリース kms-mfa v${{ inputs.version }}
+
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: '出す版（kms-mfa/nsuite_kms_mfa.py の VERSION と同じ値。例: 1.0.0）'
+        description: >-
+          出す版（kms-mfa/nsuite_kms_mfa.py の VERSION と同じ値。例: 1.0.0）。
+          実行すると、main の kms-mfa/nsuite_kms_mfa.py をテストし、
+          タグ kms-mfa-v<版> を付けて Release を作り、そのファイルを添付します。
+          README の「公開している SHA-256」の表にその版の行が無い、
+          VERSION と合わない、同じ版のタグが既にある、のどれかなら何も作らずに止まります
         required: true
         type: string
+      confirm:
+        description: >-
+          作った Release とタグは、同じ版で出し直せません（README の SHA-256 と食い違うため）。
+          main のファイルをこの版として出してよければチェック
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,6 +39,12 @@ jobs:
       VERSION: ${{ inputs.version }}
       TAG: kms-mfa-v${{ inputs.version }}
     steps:
+      - name: Check the confirmation
+        if: ${{ !inputs.confirm }}
+        run: |
+          echo "「出してよければチェック」にチェックを付けて実行してください" >&2
+          exit 1
+
       # 顧客は Release の添付ファイルを実行するので、main からしか出さない
       - name: Check the branch is main
         if: github.ref != 'refs/heads/main'
@@ -92,3 +113,16 @@ jobs:
             echo "Release の添付ファイルの SHA-256 が、main のファイルと一致しません（${expected}）" >&2
             exit 1
           fi
+
+      - name: Summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$(gh release view "$TAG" --json url --jq .url)"
+          {
+            echo "## ${TAG} を出しました"
+            echo
+            echo "- Release: ${url}"
+            echo "- コミット: \`${GITHUB_SHA}\`"
+            echo "- \`nsuite_kms_mfa.py\` の SHA-256: \`$(sha256sum kms-mfa/nsuite_kms_mfa.py | cut -d' ' -f1)\`（README の表の値と同じ）"
+          } >> "$GITHUB_STEP_SUMMARY"
