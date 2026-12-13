@@ -10,7 +10,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -70,6 +70,7 @@ MUTATING = {
     'iam create-user',
     'iam put-user-policy',
     'iam create-access-key',
+    'iam delete-user-policy',
 }
 
 
@@ -132,6 +133,43 @@ def check_responses(no_mfa: str, with_mfa: str) -> Dict[Tuple[str, str], Respons
         ('kms', 'list-grants'): {'Grants': [], 'Truncated': False},
         ('iam', 'get-user-policy'): no_such_entity(),
     }
+
+
+def direct_key_policy(condition: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """そのユーザーに kms:Sign を直接許すキーポリシー（root への委任も残す）。"""
+    statement: Dict[str, Any] = {'Sid': 'Direct', 'Effect': 'Allow', 'Principal': {'AWS': USER_ARN}, 'Action': 'kms:Sign', 'Resource': '*'}
+    if condition:
+        statement['Condition'] = condition
+    root = json.loads(root_only_key_policy()['Policy'])['Statement'][0]
+    return {'Policy': json.dumps({'Version': '2012-10-17', 'Statement': [root, statement]})}
+
+
+def sign_grant() -> Dict[str, Any]:
+    return {'Grants': [{'GrantId': 'g1', 'GranteePrincipal': USER_ARN, 'Operations': ['Sign']}], 'Truncated': False}
+
+
+def simulate_with_deny(no_mfa: str, with_mfa: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    """IAM の判定。NsuiteRequireMfa が付いている（PolicyInputList で渡された）ときは、MFA なしの BYPASS_ACTIONS を明示的に拒否する。"""
+
+    def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+        state = mfa_state(params)
+        denied = state != 'true' and bool(params.get('PolicyInputList'))
+        results = []
+        for action in params['ActionNames']:
+            decision = with_mfa if state == 'true' else no_mfa
+            if denied and action in tool.BYPASS_ACTIONS:
+                decision = 'explicitDeny'
+            results.append(eval_result(action, decision))
+        return {'EvaluationResults': results, 'IsTruncated': False}
+
+    return respond
+
+
+def denied_without_mfa(with_mfa: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    """NsuiteRequireMfa が既に付いている署名者の IAM の判定。"""
+    return simulate_by_mfa(
+        'implicitDeny', with_mfa, {(a, s): 'explicitDeny' for a in tool.BYPASS_ACTIONS for s in ('absent', 'false')}
+    )
 
 
 class ParseKeyArnTest(unittest.TestCase):
@@ -211,6 +249,37 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertEqual(tool.decode_policy_document(policy), policy)
 
 
+class BuildRequireMfaPolicyTest(unittest.TestCase):
+    def test_MFAが無いか1時間を超えたら抜け道になる3つの操作を拒否する(self) -> None:
+        policy = tool.build_require_mfa_policy([KEY_ARN])
+        without, old = policy['Statement']
+        for statement in (without, old):
+            with self.subTest(sid=statement['Sid']):
+                self.assertEqual(statement['Effect'], 'Deny')
+                self.assertEqual(statement['Action'], ['kms:Sign', 'kms:CreateGrant', 'kms:PutKeyPolicy'])
+                self.assertEqual(statement['Resource'], [KEY_ARN])
+        # 長期キーには MFA のキー自体が無いので、拒否側は IfExists（Bool だと長期キーを拒否できない）
+        self.assertEqual(without['Condition'], {'BoolIfExists': {'aws:MultiFactorAuthPresent': 'false'}})
+        self.assertEqual(old['Condition'], {'NumericGreaterThan': {'aws:MultiFactorAuthAge': '3600'}})
+
+    def test_公開鍵の取得は拒否しない(self) -> None:
+        self.assertNotIn('kms:GetPublicKey', json.dumps(tool.build_require_mfa_policy([KEY_ARN])))
+
+
+class KeySideSignTest(unittest.TestCase):
+    def test_キーポリシーでそのユーザーにSignを許していれば条件に関係なく鍵側の許可とみなす(self) -> None:
+        for condition in (None, {'Bool': {'aws:MultiFactorAuthPresent': 'true'}}):
+            with self.subTest(condition=condition):
+                policy = json.loads(direct_key_policy(condition)['Policy'])
+                self.assertTrue(tool.key_policy_allows_sign(policy, USER_ARN))
+
+    def test_rootへの委任や拒否の文は鍵側の許可とみなさない(self) -> None:
+        policy = json.loads(root_only_key_policy()['Policy'])
+        self.assertFalse(tool.key_policy_allows_sign(policy, USER_ARN))
+        deny = {'Statement': [{'Effect': 'Deny', 'Principal': '*', 'Action': 'kms:Sign', 'Resource': '*'}]}
+        self.assertFalse(tool.key_policy_allows_sign(deny, USER_ARN))
+
+
 class KeyPolicyBypassTest(unittest.TestCase):
     def statement(self, **overrides: Any) -> Dict[str, Any]:
         base: Dict[str, Any] = {
@@ -251,12 +320,13 @@ class KeyPolicyBypassTest(unittest.TestCase):
             with self.subTest(action=action):
                 found = self.bypasses(self.statement(Action=action))
                 self.assertEqual(len(found), 1)
-                self.assertIn(action, found[0])
+                self.assertIn(action, found[0].message)
+                self.assertEqual(found[0].actions, (action,))
 
     def test_NotActionでSignだけを除いてもCreateGrantが残れば注意する(self) -> None:
         found = self.bypasses(self.statement(NotAction=['kms:Sign'], Action=None))
         self.assertEqual(len(found), 1)
-        self.assertIn('kms:CreateGrant', found[0])
+        self.assertIn('kms:CreateGrant', found[0].message)
 
     def test_AWSのサービス用に限ったCreateGrantは注意しない(self) -> None:
         condition = {'Bool': {'kms:GrantIsForAWSResource': 'true'}}
@@ -297,7 +367,8 @@ class GrantBypassTest(unittest.TestCase):
         ]
         found = tool.find_grant_bypasses(grants, USER_ARN)
         self.assertEqual(len(found), 1)
-        self.assertIn('g1', found[0])
+        self.assertIn('g1', found[0].message)
+        self.assertEqual(found[0].actions, ('kms:Sign',))
 
 
 class CheckCommandTest(unittest.TestCase):
@@ -566,6 +637,59 @@ class CheckCommandTest(unittest.TestCase):
                 self.assertIn('期限を読み取れません', out)
                 self.assertIn('delete-user-policy', out)
 
+    def test_MFAなしで署名できればrequire_mfaのコマンドを案内する(self) -> None:
+        code, out = self.run_check(FakeAws(check_responses(no_mfa='allowed', with_mfa='allowed')))
+        self.assertEqual(code, 1)
+        self.assertIn(f'require-mfa --user {USER} --key-arn {KEY_ARN}', out)
+
+    def test_キーポリシーの直接許可もIAMが明示的に拒否していれば注意しない(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = denied_without_mfa('allowed')
+        responses[('kms', 'get-key-policy')] = direct_key_policy()
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 0)
+        self.assertIn('IAM の明示的な拒否が優先', out)
+
+    def test_グラントもIAMが明示的に拒否していれば注意しない(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = denied_without_mfa('allowed')
+        responses[('kms', 'list-grants')] = sign_grant()
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 0)
+        self.assertIn('IAM の明示的な拒否が優先', out)
+
+    def test_明示的な拒否が長期キーだけならMFAなしのセッションが残るので注意する(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'simulate-principal-policy')] = simulate_by_mfa(
+            'implicitDeny', 'allowed', {(a, 'absent'): 'explicitDeny' for a in tool.BYPASS_ACTIONS}
+        )
+        responses[('kms', 'list-grants')] = sign_grant()
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn('! グラント g1', out)
+
+    def test_MFAありの許可が鍵側にしか無くても拒否とは言わない(self) -> None:
+        # simulate はキーポリシーとグラントを評価しないので、MFA ありの列は「拒否（暗黙）」と出る
+        for label, overrides in (
+            ('キーポリシー', {('kms', 'get-key-policy'): direct_key_policy()}),
+            ('グラント', {('kms', 'list-grants'): sign_grant()}),
+        ):
+            with self.subTest(label):
+                responses = check_responses(no_mfa='implicitDeny', with_mfa='implicitDeny')
+                responses[('iam', 'simulate-principal-policy')] = denied_without_mfa('implicitDeny')
+                responses.update(overrides)
+                code, out = self.run_check(FakeAws(responses))
+                self.assertEqual(code, 0)
+                self.assertIn('MFA ありの許可は鍵側', out)
+                self.assertNotIn('MFA ありでも拒否', out)
+
+    def test_MFA条件付きのキーポリシーだけで許可している署名者も正しい設定と判定する(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='implicitDeny')
+        responses[('kms', 'get-key-policy')] = direct_key_policy({'Bool': {'aws:MultiFactorAuthPresent': 'true'}})
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 0)
+        self.assertIn('MFA ありの許可は鍵側', out)
+
     def test_KMSの呼び出しは鍵のリージョンに向ける(self) -> None:
         aws = FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed'))
         self.run_check(aws)
@@ -600,6 +724,10 @@ def onboard_responses(overrides: Optional[Dict[Tuple[str, str], Response]] = Non
         ('iam', 'create-access-key'): {
             'AccessKey': {'AccessKeyId': 'AKIAEXAMPLE0000000001', 'SecretAccessKey': 'secret-example', 'UserName': USER}
         },
+        # MFA なしの経路が残っていないかを確かめる（既定は、経路が無い署名者）
+        ('iam', 'simulate-principal-policy'): simulate_by_mfa('implicitDeny', 'allowed'),
+        ('kms', 'get-key-policy'): root_only_key_policy(),
+        ('kms', 'list-grants'): {'Grants': [], 'Truncated': False},
     }
     responses.update(overrides or {})
     return responses
@@ -724,7 +852,7 @@ class OnboardCommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
-    def test_期限切れの登録用ポリシーは上書きせずextend_registrationを案内する(self) -> None:
+    def test_期限切れの登録用ポリシーは上書きせずallow_mfa_registrationを案内する(self) -> None:
         expired = tool.build_registration_policy(USER_ARN, '2026-10-01T00:00:00Z')
         aws = FakeAws(
             onboard_responses(
@@ -739,7 +867,7 @@ class OnboardCommandTest(unittest.TestCase):
         )
         _, out = self.run_onboard(aws, '--yes')
         self.assertEqual(set(aws.operations()) & MUTATING, set())
-        self.assertIn('extend-registration', out)
+        self.assertIn('allow-mfa-registration', out)
 
 
 class OnboardKeysAndAccessKeyTest(unittest.TestCase):
@@ -806,11 +934,11 @@ class OnboardKeysAndAccessKeyTest(unittest.TestCase):
         self.assertIn('delete-access-key', out)
 
 
-class ExtendRegistrationTest(unittest.TestCase):
+class AllowMfaRegistrationTest(unittest.TestCase):
     def run_extend(self, aws: FakeAws, *extra: str) -> Tuple[int, str]:
         out = io.StringIO()
         with redirect_stdout(out):
-            code = tool.main(['extend-registration', '--user', USER, *extra], aws=aws, now=lambda: NOW)
+            code = tool.main(['allow-mfa-registration', '--user', USER, *extra], aws=aws, now=lambda: NOW)
         return code, out.getvalue()
 
     def responses(self, mfa_devices: List[Dict[str, str]]) -> Dict[Tuple[str, str], Response]:
@@ -821,7 +949,7 @@ class ExtendRegistrationTest(unittest.TestCase):
             ('iam', 'put-user-policy'): {},
         }
 
-    def test_期限を延ばして付け直す(self) -> None:
+    def test_登録用ポリシーを今からの期限で付ける(self) -> None:
         aws = FakeAws(self.responses([]))
         code, out = self.run_extend(aws, '--hours', '2', '--yes')
         self.assertEqual(code, 0)
@@ -844,6 +972,302 @@ class ExtendRegistrationTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn('iam put-user-policy', aws.operations())
         self.assertIn('ARN を入力', out)
+
+    def test_旧名のextend_registrationは受け付けない(self) -> None:
+        # v1.0.0 の公開前に改名した（旧名で使っている顧客はいない）
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            tool.main(['extend-registration', '--user', USER], aws=FakeAws({}), now=lambda: NOW)
+        self.assertEqual(ctx.exception.code, 2)
+
+
+class OnboardPathsWithoutMfaTest(unittest.TestCase):
+    """onboard は許可を足すだけなので、元から MFA なしで署名できる署名者に流しても MFA は必須にならない。"""
+
+    EXISTING = {('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}}}
+
+    def run_onboard(self, aws: FakeAws, *extra: str, confirm: Optional[Callable[[str], bool]] = None) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = tool.main(
+                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *extra],
+                aws=aws,
+                now=lambda: NOW,
+                confirm=confirm or (lambda _: True),
+            )
+        return code, out.getvalue()
+
+    def test_既存の署名者がMFAなしで署名できれば発行はしてrequire_mfaを案内し注意で終わる(self) -> None:
+        aws = FakeAws(onboard_responses({**self.EXISTING, ('iam', 'simulate-principal-policy'): simulate_by_mfa('allowed', 'allowed')}))
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('iam put-user-policy', aws.operations())
+        self.assertIn('MFA は必須になりません', out)
+        self.assertIn(f'require-mfa --user {USER} --key-arn {KEY_ARN}', out)
+
+    def test_注意は確認のプロンプトより前に出す(self) -> None:
+        aws = FakeAws(onboard_responses({**self.EXISTING, ('iam', 'simulate-principal-policy'): simulate_by_mfa('allowed', 'allowed')}))
+        out = io.StringIO()
+        shown: List[str] = []
+
+        def confirm(_: str) -> bool:
+            shown.append(out.getvalue())
+            return False
+
+        with redirect_stdout(out):
+            code = tool.main(['onboard', '--user', USER, '--key-arn', KEY_ARN], aws=aws, now=lambda: NOW, confirm=confirm)
+        self.assertEqual(code, 1)
+        self.assertIn('require-mfa', shown[0])
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+
+    def test_dry_runでも注意して終了コード1(self) -> None:
+        aws = FakeAws(onboard_responses({**self.EXISTING, ('kms', 'list-grants'): sign_grant()}))
+        code, out = self.run_onboard(aws, '--dry-run')
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('グラント g1', out)
+
+    def test_新しいユーザーはsimulateせずキーポリシーとグラントだけ見る(self) -> None:
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertNotIn('iam simulate-principal-policy', aws.operations())
+        self.assertIn('kms get-key-policy', aws.operations())
+        self.assertNotIn('require-mfa', out)
+
+    def test_新しいユーザーでもキーポリシーが全員に署名を許していれば注意する(self) -> None:
+        everyone = {'Policy': json.dumps({'Statement': [{'Effect': 'Allow', 'Principal': '*', 'Action': 'kms:Sign', 'Resource': '*'}]})}
+        aws = FakeAws(onboard_responses({('kms', 'get-key-policy'): everyone}))
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('require-mfa', out)
+
+    def test_既にrequire_mfaで塞いであればキーポリシーの直接許可があっても注意しない(self) -> None:
+        aws = FakeAws(onboard_responses({
+            **self.EXISTING,
+            ('iam', 'simulate-principal-policy'): denied_without_mfa('allowed'),
+            ('kms', 'get-key-policy'): direct_key_policy(),
+        }))
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertNotIn('MFA は必須になりません', out)
+
+    def test_確かめる権限が無くても発行は続けてcheckを案内する(self) -> None:
+        aws = FakeAws(onboard_responses({
+            **self.EXISTING,
+            ('iam', 'simulate-principal-policy'): tool.AwsError('AccessDenied', 'denied'),
+            ('kms', 'list-grants'): tool.AwsError('AccessDeniedException', 'denied'),
+        }))
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('iam put-user-policy', aws.operations())
+        self.assertIn('確かめきれませんでした', out)
+        self.assertIn('iam:SimulatePrincipalPolicy', out)
+        self.assertIn('kms:ListGrants', out)
+
+    def test_判定に使えない条件キーがあれば確かめきれないと出す(self) -> None:
+        def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+            response = simulate_by_mfa('implicitDeny', 'allowed')(params)
+            for result in response['EvaluationResults']:
+                result['MissingContextValues'] = ['kms:ResourceAliases']
+            return response
+
+        aws = FakeAws(onboard_responses({**self.EXISTING, ('iam', 'simulate-principal-policy'): respond}))
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('kms:ResourceAliases', out)
+
+
+def require_responses(overrides: Optional[Dict[Tuple[str, str], Response]] = None) -> Dict[Tuple[str, str], Response]:
+    """MFA なしで署名できる既存の署名者（MFA デバイスは登録済み）。"""
+    responses: Dict[Tuple[str, str], Response] = {
+        ('sts', 'get-caller-identity'): {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:user/admin'},
+        ('kms', 'describe-key'): {
+            'KeyMetadata': {'Arn': KEY_ARN, 'KeyUsage': 'SIGN_VERIFY', 'KeySpec': 'ECC_SECG_P256K1', 'KeyState': 'Enabled'}
+        },
+        ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
+        ('iam', 'list-mfa-devices'): {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]},
+        ('iam', 'get-user-policy'): no_such_entity(),
+        ('iam', 'put-user-policy'): {},
+        ('iam', 'delete-user-policy'): {},
+        ('iam', 'simulate-principal-policy'): simulate_with_deny('allowed', 'allowed'),
+        ('kms', 'get-key-policy'): root_only_key_policy(),
+        ('kms', 'list-grants'): {'Grants': [], 'Truncated': False},
+    }
+    responses.update(overrides or {})
+    return responses
+
+
+def inline_policies(policies: Dict[str, Dict[str, Any]]) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+        if params['PolicyName'] not in policies:
+            raise no_such_entity()
+        return {'PolicyDocument': policies[params['PolicyName']]}
+
+    return respond
+
+
+class RequireMfaTest(unittest.TestCase):
+    OTHER_KEY_ARN = f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:key/0000aaaa-12ab-34cd-56ef-1234567890ab'
+
+    def run_require(self, aws: FakeAws, *extra: str, confirm: Optional[Callable[[str], bool]] = None) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = tool.main(
+                ['require-mfa', '--user', USER, '--key-arn', KEY_ARN, *extra],
+                aws=aws,
+                now=lambda: NOW,
+                confirm=confirm or (lambda _: True),
+            )
+        return code, out.getvalue()
+
+    def put_policy(self, aws: FakeAws) -> Dict[str, Any]:
+        params = aws.params_of('iam', 'put-user-policy')
+        self.assertEqual(params['PolicyName'], 'NsuiteRequireMfa')
+        return json.loads(params['PolicyDocument'])
+
+    def test_拒否のポリシーを付け元に戻すコマンドを出す(self) -> None:
+        aws = FakeAws(require_responses())
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy([KEY_ARN]))
+        self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NsuiteRequireMfa', out)
+        self.assertIn(f'check --user {USER} --key-arn {KEY_ARN}', out)
+
+    def test_dry_runは変更せず今と適用後の判定を並べる(self) -> None:
+        aws = FakeAws(require_responses())
+        code, out = self.run_require(aws, '--dry-run')
+        self.assertEqual(code, 0)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        for expected in ['いま', '適用後', '拒否（明示）', 'NsuiteRequireMfa']:
+            self.assertIn(expected, out)
+
+    def test_適用後の判定は付けるポリシーをPolicyInputListに渡して適用前に求める(self) -> None:
+        aws = FakeAws(require_responses())
+        self.run_require(aws, '--dry-run')
+        inputs = [p.get('PolicyInputList') for s, o, p, _ in aws.calls if o == 'simulate-principal-policy']
+        expected = [json.dumps(tool.build_require_mfa_policy([KEY_ARN]))]
+        self.assertEqual(inputs, [None, None, None, expected, expected, expected])
+
+    def test_MFAデバイスが無ければ何もせず止めてallow_mfa_registrationを案内する(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'list-mfa-devices'): {'MFADevices': []}}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn(f'allow-mfa-registration --user {USER}', out)
+
+    def test_FIDOセキュリティキーしか無ければ使えないので止める(self) -> None:
+        # FIDO は GetSessionToken の MFA に使えないため、N Suite のウォレットは MFA ありの一時認証情報を取れない
+        u2f = {'SerialNumber': f'arn:aws:iam::{ACCOUNT}:u2f/user/{USER}/fido-abc'}
+        aws = FakeAws(require_responses({('iam', 'list-mfa-devices'): {'MFADevices': [u2f]}}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('FIDO', out)
+        self.assertIn('ARN を入力', out)
+
+    def test_FIDOと仮想MFAの両方があれば適用する(self) -> None:
+        devices = [
+            {'SerialNumber': f'arn:aws:iam::{ACCOUNT}:u2f/user/{USER}/fido-abc'},
+            {'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/{USER}'},
+        ]
+        aws = FakeAws(require_responses({('iam', 'list-mfa-devices'): {'MFADevices': devices}}))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertIn('iam put-user-policy', aws.operations())
+
+    def test_MFAありでも許可が無ければ誰も署名できなくなるので止めてonboardを案内する(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'simulate-principal-policy'): simulate_with_deny('implicitDeny', 'implicitDeny')}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('onboard', out)
+
+    def test_許可が鍵側にしか無い署名者にも適用する(self) -> None:
+        for label, overrides in (
+            ('キーポリシー', {('kms', 'get-key-policy'): direct_key_policy()}),
+            ('グラント', {('kms', 'list-grants'): sign_grant()}),
+        ):
+            with self.subTest(label):
+                aws = FakeAws(require_responses({
+                    ('iam', 'simulate-principal-policy'): simulate_with_deny('implicitDeny', 'implicitDeny'),
+                    **overrides,
+                }))
+                code, out = self.run_require(aws, '--yes')
+                self.assertEqual(code, 0)
+                self.assertIn('iam put-user-policy', aws.operations())
+                self.assertIn('MFA ありの許可は鍵側', out)
+                self.assertIn('IAM の明示的な拒否が優先', out)
+
+    def test_判定に使えない条件キーがあれば止めずに確かめられないと出し注意で終わる(self) -> None:
+        def respond(params: Dict[str, Any]) -> Dict[str, Any]:
+            response = simulate_with_deny('implicitDeny', 'implicitDeny')(params)
+            for result in response['EvaluationResults']:
+                result['MissingContextValues'] = ['kms:ResourceAliases']
+            return response
+
+        aws = FakeAws(require_responses({('iam', 'simulate-principal-policy'): respond}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('iam put-user-policy', aws.operations())
+        self.assertIn('確かめられません', out)
+
+    def test_登録用ポリシーがあれば外してから拒否を付ける(self) -> None:
+        registration = tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')
+        aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NsuiteMfaRegistration': registration})}))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertEqual([op for op in aws.operations() if op in MUTATING], ['iam delete-user-policy', 'iam put-user-policy'])
+        self.assertEqual(aws.params_of('iam', 'delete-user-policy'), {'UserName': USER, 'PolicyName': 'NsuiteMfaRegistration'})
+
+    def test_既に同じ内容なら変更なし(self) -> None:
+        current = tool.build_require_mfa_policy([KEY_ARN])
+        aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NsuiteRequireMfa': current})}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('変更なし', out)
+
+    def test_既にある鍵の拒否は消さずに足す(self) -> None:
+        current = tool.build_require_mfa_policy([self.OTHER_KEY_ARN])
+        aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NsuiteRequireMfa': current})}))
+        _, out = self.run_require(aws, '--yes')
+        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy(sorted([KEY_ARN, self.OTHER_KEY_ARN])))
+        self.assertIn('更新する', out)
+
+    def test_確認のプロンプトでウォレットのMFA設定を念を押し断れば変更しない(self) -> None:
+        aws = FakeAws(require_responses())
+        asked: List[str] = []
+        code, _ = self.run_require(aws, confirm=lambda message: asked.append(message) or False)
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('MFA 設定済み', asked[0])
+        self.assertIn(ACCOUNT, asked[0])
+
+    def test_インラインポリシーの上限で失敗したら上限と対処を出す(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'put-user-policy'): tool.AwsError('LimitExceeded', 'Maximum policy size')}))
+        code, out = self.run_require(aws, '--yes')
+        self.assertEqual(code, 2)
+        self.assertIn('2,048', out)
+        self.assertIn(f'aws iam list-user-policies --user-name {USER}', out)
+
+    def test_ほかのAWSのエラーはそのまま失敗にする(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'put-user-policy'): tool.AwsError('AccessDenied', 'denied')}))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 2)
+
+    def test_ユーザーが無ければ止める(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'get-user'): no_such_entity()}))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+
+    def test_署名用でない鍵なら止める(self) -> None:
+        aws = FakeAws(require_responses(
+            {('kms', 'describe-key'): {'KeyMetadata': {'KeyUsage': 'ENCRYPT_DECRYPT', 'KeySpec': 'SYMMETRIC_DEFAULT', 'KeyState': 'Enabled'}}}
+        ))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
 class AwsCliTest(unittest.TestCase):

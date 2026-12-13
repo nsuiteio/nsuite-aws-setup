@@ -106,7 +106,7 @@ class AwsCliContractTest(unittest.TestCase):
         self.assertEqual(operations, {
             'sts get-caller-identity',
             'iam get-user', 'iam create-user',
-            'iam get-user-policy', 'iam put-user-policy',
+            'iam get-user-policy', 'iam put-user-policy', 'iam delete-user-policy',
             'iam list-mfa-devices', 'iam list-access-keys', 'iam create-access-key',
             'iam simulate-principal-policy',
             'kms describe-key', 'kms get-key-policy', 'kms list-grants',

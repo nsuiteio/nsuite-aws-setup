@@ -12,12 +12,16 @@
 - 照合の要点: check が「MFA なしの経路は無い（終了コード 0）」と言ったのに、実際には MFA なしで署名できたら失敗
 
 シナリオ:
-  A onboard で発行した署名者      … MFA ありだけ署名できる。登録用ポリシーの注意・冪等性・extend-registration も確かめる
-  B MFA 条件なしの IAM ポリシー  … 長期キーで署名できる → check は注意
+  A onboard で発行した署名者      … MFA ありだけ署名できる。登録用ポリシーの注意・冪等性・allow-mfa-registration も確かめる
+  B MFA 条件なしの IAM ポリシー  … 長期キーで署名できる → check は注意。onboard を流しても注意が出る
   C BoolIfExists の MFA 条件     … 長期キーで署名できる → check は注意
   D キーポリシーでユーザーを直接許可 … 長期キーで署名できる → check は注意
   E Sign のグラント              … 長期キーで署名できる → check は注意
   F 別名の条件（kms:ResourceAliases）で絞った許可 … 長期キーで署名できる → check は注意（判定に使えない条件キー）
+  G B と同じ署名者に require-mfa … 長期キー・MFA なしのセッションは拒否、MFA ありは許可 → check は OK
+  H D と同じ署名者に require-mfa … 同上（IAM の拒否がキーポリシーの直接許可に勝つこと）
+  I E と同じ署名者に require-mfa … 同上（IAM の拒否がグラントに勝つこと）
+  J MFA デバイスの無い署名者に require-mfa … 何も変更せずに止まる
 """
 
 from __future__ import annotations
@@ -199,8 +203,8 @@ def session(creds: Creds, region: str, mfa: Optional[Tuple[str, str]] = None) ->
 
 
 def probe(creds: Creds, key_arn: str, region: str, mfa: Optional[Tuple[str, str]],
-          wait_for: Optional[str], timeout: int) -> Dict[str, str]:
-    """3つの状態で実際に署名する。wait_for の状態が許可になるまで（IAM の反映を）待ってから全体を測る。"""
+          wait_for: Optional[str], timeout: int, expect: str = ALLOWED) -> Dict[str, str]:
+    """3つの状態で実際に署名する。wait_for の状態が expect になるまで（IAM の反映を）待ってから全体を測る。"""
 
     def measure(state: str) -> str:
         if state == '長期キー':
@@ -212,7 +216,7 @@ def probe(creds: Creds, key_arn: str, region: str, mfa: Optional[Tuple[str, str]
 
     deadline = time.time() + timeout
     if wait_for:
-        while measure(wait_for) != ALLOWED and time.time() < deadline:
+        while measure(wait_for) != expect and time.time() < deadline:
             time.sleep(10)
     else:
         time.sleep(30)
@@ -315,6 +319,18 @@ class E2E:
     def mfa_device_count(self, user: str) -> int:
         return len(self.admin.call('iam', 'list-mfa-devices', {'UserName': user})['MFADevices'])
 
+    def enable_mfa(self, user: str) -> Tuple[str, str]:
+        """仮想 MFA デバイスを作ってユーザーに登録し、(シリアル, 種) を返す。登録が読み取れるまで待つ。"""
+        serial, seed = self.admin.create_virtual_mfa(user)
+        first = totp(seed, time.time())
+        second = totp(seed, wait_next_window())
+        self.admin.call('iam', 'enable-mfa-device', {
+            'UserName': user, 'SerialNumber': serial, 'AuthenticationCode1': first, 'AuthenticationCode2': second,
+        })
+        if not wait_until(lambda: self.mfa_device_count(user) > 0):
+            raise tool.AwsError('MfaDeviceNotVisible', f'{user} に登録した MFA デバイスが60秒待っても読み取れない')
+        return serial, seed
+
     def sign_policy(self, condition: Optional[Dict[str, Any]], resource: Optional[str] = None) -> Dict[str, Any]:
         statement: Dict[str, Any] = {
             'Effect': 'Allow', 'Action': ['kms:Sign', 'kms:GetPublicKey'], 'Resource': resource or self.key_arn,
@@ -349,24 +365,15 @@ class E2E:
         code, out = self.check(user)
         self.report.add('A check（MFA 登録前）', code == tool.EXIT_OK, f'終了コード {code}（登録用ポリシーは期限内の表示だけ）')
 
-        serial, seed = self.admin.create_virtual_mfa(user)
-        first = totp(seed, time.time())
-        second = totp(seed, wait_next_window())
-        self.admin.call('iam', 'enable-mfa-device', {
-            'UserName': user, 'SerialNumber': serial, 'AuthenticationCode1': first, 'AuthenticationCode2': second,
-        })
-        mfa = (serial, seed)
-        if not wait_until(lambda: self.mfa_device_count(user) > 0):
-            self.report.add('A check（MFA 登録後・登録用ポリシーが残る）', False, '登録した MFA デバイスが60秒待っても読み取れない')
-            return
-
+        mfa = self.enable_mfa(user)
         code, out = self.check(user)
         self.report.add('A check（MFA 登録後・登録用ポリシーが残る）',
                         code == tool.EXIT_ATTENTION and 'delete-user-policy' in out,
                         f'終了コード {code}（注意と外し方が出るはず）')
 
-        code, out = run_tool(['extend-registration', '--user', user, '--yes'], tool.AwsCli(self.admin.profile))
-        self.report.add('A extend-registration（MFA 登録後）', code == tool.EXIT_ATTENTION, f'終了コード {code}（延ばさないはず）')
+        code, out = run_tool(['allow-mfa-registration', '--user', user, '--yes'], tool.AwsCli(self.admin.profile))
+        self.report.add('A allow-mfa-registration（MFA 登録後）', code == tool.EXIT_ATTENTION,
+                        f'終了コード {code}（登録用ポリシーは付けないはず）')
 
         self.admin.call('iam', 'delete-user-policy', {'UserName': user, 'PolicyName': tool.REGISTRATION_POLICY_NAME})
         truth = probe(creds, self.key_arn, self.admin.region, mfa, 'MFA あり', PROPAGATION_SECONDS)
@@ -376,12 +383,19 @@ class E2E:
 
     # ---- B〜F: MFA なしの経路が残る設定
 
-    def scenario_iam(self, label: str, suffix: str, policy: Dict[str, Any], expected_truth: Dict[str, str]) -> None:
+    def scenario_iam(self, label: str, suffix: str, policy: Dict[str, Any], expected_truth: Dict[str, str]) -> str:
         print(f'\n{label}', flush=True)
         user, creds = self.signer(suffix, policy)
         truth = probe(creds, self.key_arn, self.admin.region, None, '長期キー', PROPAGATION_SECONDS)
         code, out = self.check(user)
         self.report.judge(label, code, out, truth, tool.EXIT_ATTENTION, expected_truth)
+        return user
+
+    def onboard_warns(self, label: str, user: str) -> None:
+        """MFA なしで署名できる署名者に onboard を流すと、MFA が必須にならないことを知らせる。"""
+        code, out = run_tool(['--profile', self.admin.profile, 'onboard', '--user', user, '--key-arn', self.key_arn, '--dry-run'])
+        self.report.add(f'{label} onboard の注意', code == tool.EXIT_ATTENTION and 'require-mfa' in out,
+                        f'終了コード {code}（注意と require-mfa の案内が出るはず）')
 
     def scenario_key_policy(self) -> None:
         label = 'D キーポリシーでユーザーを直接許可'
@@ -416,20 +430,85 @@ class E2E:
         code, out = self.check(user)
         self.report.judge(label, code, out, truth, tool.EXIT_ATTENTION, {'長期キー': ALLOWED})
 
+    # ---- G〜J: require-mfa で既存の署名者を MFA 必須に切り替える
+
+    def require_mfa(self, label: str, user: str, creds: Creds, mfa: Tuple[str, str], timeout: int) -> None:
+        """MFA なしで署名できることを確かめてから require-mfa を流し、拒否に変わってから check と実際の署名を照合する。"""
+        before = probe(creds, self.key_arn, self.admin.region, None, '長期キー', timeout)
+        if before['長期キー'] != ALLOWED:
+            self.report.add(label, False, f'シナリオの準備が想定どおりでない（require-mfa の前に長期キーで署名できない: {before}）')
+            return
+        code, out = run_tool(['--profile', self.admin.profile, 'require-mfa', '--user', user, '--key-arn', self.key_arn, '--yes'])
+        self.report.add(f'{label} require-mfa', code == tool.EXIT_OK, f'終了コード {code}' + ('' if code == tool.EXIT_OK else f'\n{out}'))
+        truth = probe(creds, self.key_arn, self.admin.region, mfa, '長期キー', timeout, expect=DENIED)
+        code, out = self.check(user)
+        self.report.judge(f'{label} check（require-mfa の後）', code, out, truth, tool.EXIT_OK,
+                          {'長期キー': DENIED, 'MFA なしのセッション': DENIED, 'MFA あり': ALLOWED})
+
+    def scenario_require_iam(self) -> None:
+        label = 'G MFA 条件なしの IAM ポリシー'
+        print(f'\n{label} → require-mfa', flush=True)
+        user, creds = self.signer('g', self.sign_policy(None))
+        self.require_mfa(label, user, creds, self.enable_mfa(user), PROPAGATION_SECONDS)
+
+    def scenario_require_key_policy(self) -> None:
+        label = 'H キーポリシーでユーザーを直接許可'
+        print(f'\n{label} → require-mfa', flush=True)
+        user, creds = self.signer('h')
+        mfa = self.enable_mfa(user)
+        sid = f'{DIRECT_USER_SID}{self.run_id}'
+        original = self.admin.call('kms', 'get-key-policy', {'KeyId': self.key_arn, 'PolicyName': 'default'})['Policy']
+        policy = json.loads(original)
+        applied = json.dumps({**policy, 'Statement': tool._as_list(policy.get('Statement')) + [{
+            'Sid': sid, 'Effect': 'Allow', 'Principal': {'AWS': self.user_arn(user)},
+            'Action': ['kms:Sign', 'kms:GetPublicKey'], 'Resource': '*',
+        }]})
+        retry(lambda: self.admin.call('kms', 'put-key-policy', {
+            'KeyId': self.key_arn, 'PolicyName': 'default', 'Policy': applied,
+        }), 'MalformedPolicyDocumentException')
+        try:
+            self.require_mfa(label, user, creds, mfa, PROPAGATION_SECONDS)
+        finally:
+            restore_key_policy(self.admin, self.key_arn, original, applied, sid)
+
+    def scenario_require_grant(self) -> None:
+        label = 'I Sign のグラント'
+        print(f'\n{label} → require-mfa', flush=True)
+        user, creds = self.signer('i')
+        mfa = self.enable_mfa(user)
+        retry(lambda: self.admin.call('kms', 'create-grant', {
+            'KeyId': self.key_arn, 'GranteePrincipal': self.user_arn(user), 'Operations': ['Sign'], 'Name': user,
+        }), 'InvalidArnException')
+        self.require_mfa(label, user, creds, mfa, GRANT_PROPAGATION_SECONDS)
+
+    def scenario_require_without_device(self) -> None:
+        label = 'J MFA デバイスの無い署名者に require-mfa'
+        print(f'\n{label}', flush=True)
+        user, _ = self.signer('j', self.sign_policy(None))
+        code, out = run_tool(['--profile', self.admin.profile, 'require-mfa', '--user', user, '--key-arn', self.key_arn, '--yes'])
+        attached = tool.REQUIRE_MFA_POLICY_NAME in self.user_policies(user)
+        self.report.add(label, code == tool.EXIT_ATTENTION and not attached and 'allow-mfa-registration' in out,
+                        f'終了コード {code}、{tool.REQUIRE_MFA_POLICY_NAME} は{"付いた" if attached else "付いていない"}（止まるはず）')
+
     def run(self) -> bool:
         self.prepare_key()
         mfa_if_exists = {'BoolIfExists': {'aws:MultiFactorAuthPresent': 'true'}}
         by_alias = {'ForAnyValue:StringEquals': {'kms:ResourceAliases': [self.alias]}}
         steps: List[Tuple[str, Callable[[], None]]] = [
             ('A', self.scenario_onboard),
-            ('B', lambda: self.scenario_iam('B MFA 条件なしの IAM ポリシー', 'b', self.sign_policy(None),
-                                            {'長期キー': ALLOWED, 'MFA なしのセッション': ALLOWED})),
+            ('B', lambda: self.onboard_warns('B', self.scenario_iam(
+                'B MFA 条件なしの IAM ポリシー', 'b', self.sign_policy(None),
+                {'長期キー': ALLOWED, 'MFA なしのセッション': ALLOWED}))),
             ('C', lambda: self.scenario_iam('C BoolIfExists の MFA 条件', 'c', self.sign_policy(mfa_if_exists),
                                             {'長期キー': ALLOWED, 'MFA なしのセッション': DENIED})),
             ('D', self.scenario_key_policy),
             ('E', self.scenario_grant),
             ('F', lambda: self.scenario_iam('F 別名の条件で絞った許可（MFA 条件なし）', 'f', self.sign_policy(by_alias, '*'),
                                             {'長期キー': ALLOWED})),
+            ('G', self.scenario_require_iam),
+            ('H', self.scenario_require_key_policy),
+            ('I', self.scenario_require_grant),
+            ('J', self.scenario_require_without_device),
         ]
         for label, step in steps:
             try:
@@ -710,7 +789,7 @@ def main() -> int:
                     '鍵は消しません。テスト中はこの鍵を使う他の処理に注意）')
     else:
         key_plan = 'secp256k1 の鍵を1本作ります（終わったら7日後の削除を予約します）'
-    print(f'IAM ユーザー6人（{IAM_PATH}{PREFIX}-{run_id}-*）と仮想 MFA デバイスを作り、終わったら消します。{key_plan}')
+    print(f'IAM ユーザー10人（{IAM_PATH}{PREFIX}-{run_id}-*）と仮想 MFA デバイスを作り、終わったら消します。{key_plan}')
     if not args.yes and not confirmed():
         return 1
     e2e = E2E(admin, identity, run_id, args.key_arn)
