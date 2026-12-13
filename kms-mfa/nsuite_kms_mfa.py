@@ -6,7 +6,8 @@ AWS CloudShell にこのファイルをアップロードして、そのまま�
 
   python3 nsuite_kms_mfa.py check --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN>
   python3 nsuite_kms_mfa.py onboard --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
-  python3 nsuite_kms_mfa.py extend-registration --user <IAM ユーザー名> --hours 1
+  python3 nsuite_kms_mfa.py allow-mfa-registration --user <IAM ユーザー名> --hours 1
+  python3 nsuite_kms_mfa.py require-mfa --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
 
 終了コード: 0 = 問題なし / 1 = 注意あり・中止した / 2 = 引数の誤り・AWS の呼び出しの失敗
 """
@@ -21,11 +22,15 @@ import subprocess
 import sys
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 VERSION = '1.0.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
+# 既存の署名者を MFA 必須に切り替える拒否のポリシー（require-mfa が付ける）
+REQUIRE_MFA_POLICY_NAME = 'NsuiteRequireMfa'
+# IAM ユーザーのインラインポリシーの合計の上限（空白は数えない）
+INLINE_POLICY_LIMIT = '2,048'
 # N Suite のウォレットは一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
 MFA_MAX_AGE_SECONDS = 3600
 MAX_REGISTRATION_HOURS = 72
@@ -158,6 +163,31 @@ def build_kms_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
     }
 
 
+def build_require_mfa_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
+    """MFA が無い、または MFA から1時間を超えたときに、署名とその迂回を拒否する。
+
+    明示的な拒否は、許可がインライン・管理ポリシー・グループ・キーポリシー・グラントのどこにあっても優先されるため、
+    既存の許可を探して直さずに済む。長期キーには MFA のキー自体が無いので、拒否側は BoolIfExists にする
+    （許可側の Bool とは逆。Bool では長期キーを拒否できない）。公開鍵の取得は秘密ではないので拒否しない。
+    """
+    statement = {'Effect': 'Deny', 'Action': list(BYPASS_ACTIONS), 'Resource': list(key_arns)}
+    return {
+        'Version': '2012-10-17',
+        'Statement': [
+            {
+                'Sid': 'NsuiteDenyWithoutMfa',
+                **statement,
+                'Condition': {'BoolIfExists': {'aws:MultiFactorAuthPresent': 'false'}},
+            },
+            {
+                'Sid': 'NsuiteDenyOldMfa',
+                **statement,
+                'Condition': {'NumericGreaterThan': {'aws:MultiFactorAuthAge': str(MFA_MAX_AGE_SECONDS)}},
+            },
+        ],
+    }
+
+
 def build_registration_policy(user_arn: str, deadline: str) -> Dict[str, Any]:
     """MFA 登録用ポリシー。docs の `${aws:username}` の代わりにユーザーの ARN を書き、パス付きのユーザーにも一致させる。"""
     match = USER_ARN_PATTERN.match(user_arn)
@@ -266,6 +296,13 @@ def _requires_bool_true(condition: Any, condition_key: str) -> bool:
     return False
 
 
+class Bypass(NamedTuple):
+    """鍵側（キーポリシー・グラント）にある、MFA なしで署名（またはその迂回）ができる経路。"""
+
+    message: str
+    actions: Tuple[str, ...]
+
+
 def _bypass_actions_of(statement: Dict[str, Any]) -> List[str]:
     condition = statement.get('Condition')
     if _requires_bool_true(condition, 'aws:MultiFactorAuthPresent'):
@@ -277,27 +314,44 @@ def _bypass_actions_of(statement: Dict[str, Any]) -> List[str]:
     return actions
 
 
-def find_key_policy_bypasses(policy: Dict[str, Any], user_arn: str) -> List[str]:
+def _user_allow_statements(policy: Dict[str, Any], user_arn: str) -> List[Tuple[int, Dict[str, Any]]]:
+    """キーポリシーのうち、そのユーザー（または全員）に何かを許可している文と、その位置。"""
+    return [
+        (index, statement)
+        for index, statement in enumerate(_as_list(policy.get('Statement')))
+        if statement.get('Effect') == 'Allow' and _principal_reaches_user(statement.get('Principal'), user_arn)
+    ]
+
+
+def find_key_policy_bypasses(policy: Dict[str, Any], user_arn: str) -> List[Bypass]:
     """キーポリシーで、そのユーザーに MFA の条件なしで署名（またはその迂回）を許している文を探す。"""
     found = []
-    for index, statement in enumerate(_as_list(policy.get('Statement'))):
-        if statement.get('Effect') != 'Allow':
-            continue
-        if not _principal_reaches_user(statement.get('Principal'), user_arn):
-            continue
+    for index, statement in _user_allow_statements(policy, user_arn):
         actions = _bypass_actions_of(statement)
         if actions:
             sid = statement.get('Sid') or f'{index + 1} 番目の文'
-            found.append(f'キーポリシーの「{sid}」が MFA の条件なしで {", ".join(actions)} を許可しています')
+            message = f'キーポリシーの「{sid}」が MFA の条件なしで {", ".join(actions)} を許可しています'
+            found.append(Bypass(message, tuple(actions)))
     return found
 
 
-def find_grant_bypasses(grants: Sequence[Dict[str, Any]], user_arn: str) -> List[str]:
+def key_policy_allows_sign(policy: Dict[str, Any], user_arn: str) -> bool:
+    """キーポリシーがそのユーザーに kms:Sign を許しているか（条件は問わない）。simulate はキーポリシーを評価しない。"""
+    return any(_covers_action(statement, 'kms:Sign') for _, statement in _user_allow_statements(policy, user_arn))
+
+
+def _sign_grants(grants: Sequence[Dict[str, Any]], user_arn: str) -> List[Dict[str, Any]]:
+    return [g for g in grants if g.get('GranteePrincipal') == user_arn and 'Sign' in _as_list(g.get('Operations'))]
+
+
+def find_grant_bypasses(grants: Sequence[Dict[str, Any]], user_arn: str) -> List[Bypass]:
     """グラントは MFA の条件を付けられないため、そのユーザーへの Sign のグラントは抜け道になる。"""
     return [
-        f'グラント {g.get("GrantId")} が MFA なしで Sign を許可しています（kms revoke-grant で取り消せます）'
-        for g in grants
-        if g.get('GranteePrincipal') == user_arn and 'Sign' in _as_list(g.get('Operations'))
+        Bypass(
+            f'グラント {g.get("GrantId")} が MFA なしで Sign を許可しています（kms revoke-grant で取り消せます）',
+            ('kms:Sign',),
+        )
+        for g in _sign_grants(grants, user_arn)
     ]
 
 
@@ -358,12 +412,18 @@ def list_mfa_devices(aws: AwsCli, user_name: str) -> List[Dict[str, Any]]:
 
 
 def simulate(
-    aws: AwsCli, user_arn: str, key_arns: Sequence[str], mfa_state: str, now: datetime
+    aws: AwsCli,
+    user_arn: str,
+    key_arns: Sequence[str],
+    mfa_state: str,
+    now: datetime,
+    extra_policies: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[Dict[Tuple[str, str], str], List[str]]:
     """(判定, 値を渡していない条件キー) を返す。
 
     simulate は値を知らない条件キーを不成立として扱うため、別名やタグで絞った許可は MFA の条件が無くても
     「拒否」と出る。MissingContextValues に MFA 以外のキーがあれば、判定をそのまま信じてはいけない。
+    extra_policies は、ユーザーに付いているポリシーに加えて評価する（付ける前に、付けた後の判定を求める）。
     """
     params: Dict[str, Any] = {
         'PolicySourceArn': user_arn,
@@ -371,6 +431,8 @@ def simulate(
         'ResourceArns': list(key_arns),
         'ContextEntries': simulation_context(mfa_state, now),
     }
+    if extra_policies:
+        params['PolicyInputList'] = [json.dumps(policy) for policy in extra_policies]
     decisions: Dict[Tuple[str, str], str] = {}
     unknown: set = set()
     while True:
@@ -403,7 +465,87 @@ def list_grants(aws: AwsCli, key_arn: str, region: str) -> List[Dict[str, Any]]:
         params = {**params, 'Marker': response['NextMarker']}
 
 
-# ---------------------------------------------------------------- check
+# ---------------------------------------------------------------- 判定（check・onboard・require-mfa で共用）
+
+# 状態 → (鍵の ARN, 操作) → simulate の判定（allowed / implicitDeny / explicitDeny）
+Decisions = Dict[str, Dict[Tuple[str, str], str]]
+
+
+class KeySide(NamedTuple):
+    """simulate では判定しきれない、鍵側（キーポリシー・グラント）の読み取り結果。"""
+
+    bypasses: List[Bypass]
+    allows_sign: bool
+    errors: List[str]
+
+
+def simulate_states(
+    aws: AwsCli, user_arn: str, key_arns: Sequence[str], now: datetime, extra_policies: Sequence[Dict[str, Any]] = ()
+) -> Tuple[Decisions, List[str]]:
+    """3つの MFA の状態それぞれの判定と、値を渡していない条件キー（MFA 以外）を返す。"""
+    results = {state: simulate(aws, user_arn, key_arns, state, now, extra_policies) for state in MFA_STATES}
+    unknown = sorted({key for _, keys in results.values() for key in keys})
+    return {state: result[0] for state, result in results.items()}, unknown
+
+
+def read_key_side(aws: AwsCli, key_arn: str, user_arn: str) -> KeySide:
+    """キーポリシーとグラントを読む。読めなかったものは errors に入れる（「無い」とは区別する）。"""
+    region, _ = parse_key_arn(key_arn)
+    bypasses: List[Bypass] = []
+    errors: List[str] = []
+    allows_sign = False
+    try:
+        policy_text = aws.call('kms', 'get-key-policy', {'KeyId': key_arn, 'PolicyName': 'default'}, region=region)
+        policy = json.loads(policy_text['Policy'])
+        bypasses += find_key_policy_bypasses(policy, user_arn)
+        allows_sign = key_policy_allows_sign(policy, user_arn)
+    except AwsError as error:
+        errors.append(f'キーポリシーを読めませんでした（kms:GetKeyPolicy の権限が要ります）: {error.code}')
+    try:
+        grants = list_grants(aws, key_arn, region)
+        bypasses += find_grant_bypasses(grants, user_arn)
+        allows_sign = allows_sign or bool(_sign_grants(grants, user_arn))
+    except AwsError as error:
+        errors.append(f'グラントを読めませんでした（kms:ListGrants の権限が要ります）: {error.code}')
+    return KeySide(bypasses, allows_sign, errors)
+
+
+def without_mfa_actions(decisions: Decisions, key_arn: str) -> List[str]:
+    """IAM が、長期キーか MFA なしのセッションで許可している、署名とその迂回の操作。"""
+    return [
+        a
+        for a in BYPASS_ACTIONS
+        if any(decisions.get(state, {}).get((key_arn, a)) == 'allowed' for state in ('absent', 'false'))
+    ]
+
+
+def _denied_without_mfa(decisions: Decisions, key_arn: str, action: str) -> bool:
+    """IAM が、長期キーと MFA なしのセッションの両方で明示的に拒否しているか。
+
+    明示的な拒否は、キーポリシーの直接許可やグラントより優先される（sand で実際に署名して確認した）。
+    """
+    return all(decisions.get(state, {}).get((key_arn, action)) == 'explicitDeny' for state in ('absent', 'false'))
+
+
+def split_bypasses(side: KeySide, decisions: Decisions, key_arn: str) -> Tuple[List[Bypass], List[Bypass]]:
+    """鍵側の経路を (使える経路, IAM の明示的な拒否で塞がっている経路) に分ける。"""
+    covered = [b for b in side.bypasses if all(_denied_without_mfa(decisions, key_arn, a) for a in b.actions)]
+    return [b for b in side.bypasses if b not in covered], covered
+
+
+def mfa_sign_source(decisions: Decisions, side: KeySide, key_arn: str) -> Optional[str]:
+    """MFA ありの署名を許可しているところ（'iam' / 'key'）。どこも許可していなければ None。"""
+    decision = decisions.get('true', {}).get((key_arn, 'kms:Sign'))
+    if decision == 'allowed':
+        return 'iam'
+    if side.allows_sign and decision != 'explicitDeny':
+        return 'key'
+    return None
+
+
+def require_mfa_command(user_name: str, key_arns: Sequence[str]) -> str:
+    keys = ' '.join(f'--key-arn {key_arn}' for key_arn in key_arns)
+    return f'    python3 nsuite_kms_mfa.py require-mfa --user {user_name} {keys}'
 
 
 def _decision_label(decision: Optional[str]) -> str:
@@ -412,50 +554,76 @@ def _decision_label(decision: Optional[str]) -> str:
     )
 
 
-def check_key_side(aws: AwsCli, key_arn: str, user_arn: str) -> List[str]:
-    """simulate では判定しきれないキーポリシーとグラントを読む。"""
-    region, _ = parse_key_arn(key_arn)
-    notes: List[str] = []
-    try:
-        policy_text = aws.call('kms', 'get-key-policy', {'KeyId': key_arn, 'PolicyName': 'default'}, region=region)
-        notes += find_key_policy_bypasses(json.loads(policy_text['Policy']), user_arn)
-    except AwsError as error:
-        notes.append(f'キーポリシーを読めませんでした（kms:GetKeyPolicy の権限が要ります）: {error.code}')
-    try:
-        notes += find_grant_bypasses(list_grants(aws, key_arn, region), user_arn)
-    except AwsError as error:
-        notes.append(f'グラントを読めませんでした（kms:ListGrants の権限が要ります）: {error.code}')
-    return notes
+# 全角スペース。判定の表は、各列の手前にある半角と全角の数を全行でそろえる。
+# CloudShell の端末は全角を2マスちょうどで描かないため、表示幅で埋めても列がずれる
+WIDE_SPACE = '\u3000'
+
+
+def _wide_cell(text: str, chars: int) -> str:
+    """全角だけの text を、全角スペースで chars 文字になるまで埋める。"""
+    return text + WIDE_SPACE * max(chars - len(text), 0)
+
+
+def print_decision_table(key_arn: str, columns: Sequence[Tuple[str, Decisions]]) -> None:
+    """simulate の判定の表。columns が2つ以上なら（いま／適用後）、操作ごとに行を並べる。"""
+    labeled = len(columns) > 1
+    # 見出しも全角だけにする（判定の「拒否（明示）」と同じ全角6文字に埋める）
+    titles = [_wide_cell('長期キー', 6), _wide_cell('ＭＦＡなし', 6), 'ＭＦＡあり（1時間以内）']
+    print('  ' + ' ' * 18 + (WIDE_SPACE * 3 + '  ' if labeled else '') + '  '.join(titles))
+    for action in CHECK_ACTIONS:
+        for index, (label, decisions) in enumerate(columns):
+            cells = [_wide_cell(_decision_label(decisions[state].get((key_arn, action))), 6) for state in MFA_STATES]
+            name = action if index == 0 else ''
+            row_label = _wide_cell(label, 3) + '  ' if labeled else ''
+            print(f'  {name:<18}{row_label}' + '  '.join(cells).rstrip(WIDE_SPACE))
+
+
+def print_key_side(side: KeySide, decisions: Decisions, key_arn: str) -> bool:
+    """鍵側の経路を表示し、使える経路か読めなかったものがあれば True を返す。"""
+    open_bypasses, covered = split_bypasses(side, decisions, key_arn)
+    for bypass in covered:
+        print(f'  - {bypass.message}。IAM の明示的な拒否が優先されるため、MFA なしでは使えません')
+    for note in [b.message for b in open_bypasses] + side.errors:
+        print(f'  ! {note}')
+    return bool(open_bypasses or side.errors)
+
+
+# ---------------------------------------------------------------- check
+
+
+def _unknown_keys_message(unknown_keys: Sequence[str]) -> str:
+    return (
+        f'IAM のポリシーに、判定に使えていない条件キーがあります: {", ".join(unknown_keys)}。'
+        'この条件が付いた文は上の表に正しく出ません（条件付きの許可は MFA なしで使えても「拒否」と出ます）。'
+        'その文に MFA の条件が付いているかを IAM コンソールで確かめてください'
+    )
 
 
 def report_simulation(
-    key_arn: str, decisions: Dict[str, Dict[Tuple[str, str], str]], unknown_keys: Sequence[str] = ()
+    user_name: str, key_arn: str, decisions: Decisions, side: KeySide, unknown_keys: Sequence[str] = ()
 ) -> bool:
-    """1つの鍵の simulate の結果を表示し、注意があれば True を返す。"""
-    print(f'  {"操作":<18}{"長期キー":<12}{"MFA なしのセッション":<14}MFA あり（1時間以内）')
-    for action in CHECK_ACTIONS:
-        labels = [_decision_label(decisions[state].get((key_arn, action))) for state in MFA_STATES]
-        print(f'  {action:<18}{labels[0]:<12}{labels[1]:<14}{labels[2]}')
-    without_mfa = [
-        a for a in BYPASS_ACTIONS if any(decisions[state].get((key_arn, a)) == 'allowed' for state in ('absent', 'false'))
-    ]
+    """1つの鍵の IAM の判定を表示し、注意があれば True を返す。"""
+    print_decision_table(key_arn, [('', decisions)])
+    without_mfa = without_mfa_actions(decisions, key_arn)
     if 'kms:Sign' in without_mfa:
-        print('  ✗ MFA なしで署名できます。KMS の許可に MFA の条件を付けてください（README の「MFA の条件」）')
+        print(
+            '  ✗ MFA なしで署名できます。署名者が N Suite のウォレットで MFA を設定した後、require-mfa で MFA を必須に'
+            'してください\n' + require_mfa_command(user_name, [key_arn])
+        )
     for action in without_mfa:
         if action != 'kms:Sign':
             print(f'  ✗ MFA なしで {action} ができます。自分へのグラントやキーポリシーの書き換えで MFA を迂回できます')
     if without_mfa:
         return True
-    if decisions['true'].get((key_arn, 'kms:Sign')) != 'allowed':
+    source = mfa_sign_source(decisions, side, key_arn)
+    if source is None:
         print('  ✗ MFA ありでも拒否されます。KMS の許可が無いか、MFA の条件が厳しすぎます（MultiFactorAuthAge は 3600 以上）')
         return True
     if unknown_keys:
-        print(
-            f'  ✗ IAM のポリシーに、判定に使えていない条件キーがあります: {", ".join(unknown_keys)}。'
-            'この条件が付いた文は上の表に正しく出ません（条件付きの許可は MFA なしで使えても「拒否」と出ます）。'
-            'その文に MFA の条件が付いているかを IAM コンソールで確かめてください'
-        )
+        print(f'  ✗ {_unknown_keys_message(unknown_keys)}')
         return True
+    if source == 'key':
+        print('  - MFA ありの許可は鍵側（キーポリシー／グラント）にあります（simulate は鍵側を評価しないため、表では拒否と出ます）')
     print('  ✓ IAM: MFA なしは拒否、MFA ありは許可')
     return False
 
@@ -484,7 +652,7 @@ def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, no
     if deadline is None:
         print(
             f'  ✗ {REGISTRATION_POLICY_NAME}: 期限を読み取れません。無期限で MFA デバイスを登録できる状態の'
-            'おそれがあります。登録が済んでいれば次のコマンドで外し、まだなら extend-registration で付け直してください\n'
+            'おそれがあります。登録が済んでいれば次のコマンドで外し、まだなら allow-mfa-registration で付け直してください\n'
             + _remove_registration_command(user_name)
         )
         return True
@@ -514,16 +682,12 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
     print(f'MFA デバイス: {len(devices)} 台' + ('（未登録）' if not devices else ''))
     attention = report_registration_policy(aws, args.user, bool(devices), now)
 
-    results = {state: simulate(aws, user_arn, key_arns, state, now) for state in MFA_STATES}
-    decisions = {state: result[0] for state, result in results.items()}
-    unknown_keys = sorted({key for _, keys in results.values() for key in keys})
+    decisions, unknown_keys = simulate_states(aws, user_arn, key_arns, now)
     for key_arn in key_arns:
         print(f'\n鍵: {key_arn}')
-        attention = report_simulation(key_arn, decisions, unknown_keys) or attention
-        notes = check_key_side(aws, key_arn, user_arn)
-        for note in notes:
-            print(f'  ! {note}')
-        attention = attention or bool(notes)
+        side = read_key_side(aws, key_arn, user_arn)
+        attention = report_simulation(args.user, key_arn, decisions, side, unknown_keys) or attention
+        attention = print_key_side(side, decisions, key_arn) or attention
 
     print(
         '\n※ simulate-principal-policy はユーザー・グループのポリシーとアクセス許可の境界を評価します。'
@@ -534,7 +698,7 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
     return EXIT_ATTENTION if attention else EXIT_OK
 
 
-# ---------------------------------------------------------------- onboard / extend-registration
+# ---------------------------------------------------------------- onboard / allow-mfa-registration / require-mfa
 
 
 def validate_signing_key(aws: AwsCli, key_arn: str) -> None:
@@ -640,7 +804,7 @@ def plan_registration_policy(
     if current_deadline:
         return None, [
             f'{REGISTRATION_POLICY_NAME} の期限（{format_jst(current_deadline)}）が切れています。'
-            f'本人が登録できる時間に extend-registration で延ばしてください'
+            f'本人が登録できる時間に allow-mfa-registration で登録を許可し直してください'
         ]
     policy = build_registration_policy(user_arn, deadline)
     plan.add(
@@ -690,6 +854,68 @@ def print_handoff(user_name: str, deadline: Optional[str], access_key: Optional[
         print(f'\n! {note}')
 
 
+def find_paths_without_mfa(
+    aws: AwsCli, user_arn: str, key_arns: Sequence[str], now: datetime, exists: bool
+) -> Tuple[List[str], List[str]]:
+    """MFA なしで署名（またはその迂回）ができる経路と、確かめきれなかったことを返す。
+
+    onboard は許可を足すだけなので、ここで見つかった経路は onboard の後も残る（適用する前に判定できる）。
+    ユーザーがまだ無ければ IAM のポリシーも無いので、キーポリシーとグラントだけ見る。
+    """
+    decisions: Decisions = {}
+    unverified: List[str] = []
+    if exists:
+        try:
+            decisions, unknown_keys = simulate_states(aws, user_arn, key_arns, now)
+            if unknown_keys:
+                unverified.append(f'IAM のポリシーに、判定に使えていない条件キーがあります: {", ".join(unknown_keys)}')
+        except AwsError as error:
+            unverified.append(f'IAM のポリシーを判定できませんでした（iam:SimulatePrincipalPolicy の権限が要ります）: {error.code}')
+    paths: List[str] = []
+    for key_arn in key_arns:
+        actions = without_mfa_actions(decisions, key_arn)
+        if actions:
+            paths.append(f'IAM のポリシーが MFA なしで {", ".join(actions)} を許可しています（鍵: {key_arn}）')
+        side = read_key_side(aws, key_arn, user_arn)
+        open_bypasses, _ = split_bypasses(side, decisions, key_arn)
+        paths += [f'{bypass.message}（鍵: {key_arn}）' for bypass in open_bypasses]
+        unverified += side.errors
+    return paths, unverified
+
+
+def report_paths_without_mfa(user_name: str, key_arns: Sequence[str], paths: List[str], unverified: List[str]) -> bool:
+    """MFA なしの経路が残るか、確かめきれなければ知らせて True を返す。"""
+    if paths:
+        print('\n! この IAM ユーザーは、既に MFA なしで署名（またはその迂回）ができます:')
+        for path in paths:
+            print(f'    - {path}')
+        print(
+            f'  {KMS_POLICY_NAME} は許可を足すだけなので、付けても署名に MFA は必須になりません。'
+            '署名者が N Suite のウォレットで MFA を設定した後、require-mfa で MFA を必須にしてください:\n'
+            + require_mfa_command(user_name, key_arns)
+        )
+    if unverified:
+        print('\n! MFA なしの経路が残っていないかを確かめきれませんでした。発行のあと check で確かめてください:')
+        for note in unverified:
+            print(f'    - {note}')
+    return bool(paths or unverified)
+
+
+def plan_access_key(plan: Plan, aws: AwsCli, user_name: str, exists: bool) -> Tuple[Dict[str, Dict[str, str]], List[str]]:
+    """アクセスキーが1本も無いときだけ作る。(作ったキーを入れる箱, 案内) を返す。"""
+    created: Dict[str, Dict[str, str]] = {}
+    keys = aws.call('iam', 'list-access-keys', {'UserName': user_name})['AccessKeyMetadata'] if exists else []
+    if keys:
+        plan.keep('アクセスキー ' + ', '.join(f'{k["AccessKeyId"]}（{k["Status"]}）' for k in keys) + '。新しくは作りません')
+        return created, access_key_notes(user_name, keys)
+
+    def create_key() -> None:
+        created['key'] = aws.call('iam', 'create-access-key', {'UserName': user_name})['AccessKey']
+
+    plan.add('アクセスキーを作成（最後に1回だけ表示）', create_key)
+    return created, []
+
+
 def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
     path = normalize_path(args.path) if args.path else None
     deadline = registration_deadline(now, args.registration_hours)
@@ -715,35 +941,33 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
 
     plan_kms_policy(plan, aws, args.user, exists, args.key_arn)
     shown_deadline, notes = plan_registration_policy(plan, aws, args.user, exists, user_arn, deadline, now)
-
-    created: Dict[str, Dict[str, str]] = {}
-    keys = aws.call('iam', 'list-access-keys', {'UserName': args.user})['AccessKeyMetadata'] if exists else []
-    if keys:
-        plan.keep('アクセスキー ' + ', '.join(f'{k["AccessKeyId"]}（{k["Status"]}）' for k in keys) + '。新しくは作りません')
-        notes = notes + access_key_notes(args.user, keys)
-    else:
-        def create_key() -> None:
-            created['key'] = aws.call('iam', 'create-access-key', {'UserName': args.user})['AccessKey']
-
-        plan.add('アクセスキーを作成（最後に1回だけ表示）', create_key)
+    created, key_notes = plan_access_key(plan, aws, args.user, exists)
+    notes = notes + key_notes
+    paths, unverified = find_paths_without_mfa(aws, user_arn, args.key_arn, now, exists)
 
     print('\n実行内容:' + ('（--dry-run のため変更しません）' if args.dry_run else ''))
     plan.show()
+    # 確認のプロンプトより前に出す（発行しても MFA が必須にならないことを、適用する前に知らせる）
+    warned = report_paths_without_mfa(args.user, args.key_arn, paths, unverified)
+    result = EXIT_ATTENTION if warned else EXIT_OK
     if args.dry_run or not plan.steps:
         if not plan.steps:
             print('作るもの・変えるものはありません')
         for note in notes:
             print(f'! {note}')
-        return EXIT_OK
+        return result
     if not args.yes and not confirm(f'AWS アカウント {identity["Account"]} に上記を適用します。続けますか'):
         print('中止しました')
         return EXIT_ATTENTION
     plan.apply()
+    if warned:
+        notes = notes + ['MFA なしの経路が残っています（上の「!」）。この発行だけでは署名に MFA は必須になりません']
     print_handoff(args.user, shown_deadline, created.get('key'), notes)
-    return EXIT_OK
+    return result
 
 
-def run_extend_registration(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
+def run_allow_mfa_registration(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
+    """MFA の登録を、今から --hours 時間許可する（登録用ポリシーを付ける。既にあれば期限を書き換える）。"""
     deadline = registration_deadline(now, args.hours)
     identity = get_identity(aws)
     user = get_user(aws, args.user)
@@ -751,11 +975,11 @@ def run_extend_registration(aws: AwsCli, args: argparse.Namespace, now: datetime
         raise UsageError(f'IAM ユーザー {args.user} が見つかりません')
     if list_mfa_devices(aws, args.user):
         print(
-            f'{args.user} には MFA デバイスがあります。2台目以降は N Suite のウォレットの QR コードでは登録できないため、期限を延ばしません。'
+            f'{args.user} には MFA デバイスがあります。2台目以降は N Suite のウォレットの QR コードでは登録できないため、登録用ポリシーは付けません。'
             'IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定してください'
         )
         return EXIT_ATTENTION
-    description = f'{REGISTRATION_POLICY_NAME} の期限を {format_jst(deadline)}（{deadline}）にする'
+    description = f'MFA の登録を {format_jst(deadline)}（{deadline}）まで許可する（{REGISTRATION_POLICY_NAME}）'
     print(('（--dry-run のため変更しません）' if args.dry_run else '') + f'\n  + {description}')
     if args.dry_run:
         return EXIT_OK
@@ -765,6 +989,169 @@ def run_extend_registration(aws: AwsCli, args: argparse.Namespace, now: datetime
     put_policy(aws, args.user, REGISTRATION_POLICY_NAME, build_registration_policy(user['Arn'], deadline))()
     print(f'  ✓ {description}')
     return EXIT_OK
+
+
+def _denied_key_arns_of(policy: Dict[str, Any]) -> List[str]:
+    for statement in _as_list(policy.get('Statement')):
+        if statement.get('Sid') == 'NsuiteDenyWithoutMfa':
+            return [str(arn) for arn in _as_list(statement.get('Resource'))]
+    return []
+
+
+def delete_policy(aws: AwsCli, user_name: str, policy_name: str) -> Callable[[], None]:
+    def action() -> None:
+        aws.call('iam', 'delete-user-policy', {'UserName': user_name, 'PolicyName': policy_name})
+
+    return action
+
+
+def report_require_preview(
+    key_arns: Sequence[str], before: Decisions, after: Decisions, sides: Dict[str, KeySide], unknown_keys: List[str]
+) -> Tuple[List[str], bool]:
+    """鍵ごとに、いまと適用後の判定を並べる。(適用すると誰も署名できなくなる鍵, 適用後に注意が残るか) を返す。"""
+    blocked: List[str] = []
+    attention = bool(unknown_keys)
+    for key_arn in key_arns:
+        print(f'\n鍵: {key_arn}')
+        print_decision_table(key_arn, [('いま', before), ('適用後', after)])
+        remaining = without_mfa_actions(after, key_arn)
+        if remaining:
+            print(f'  ✗ 適用後も MFA なしで {", ".join(remaining)} が許可されます')
+        source = mfa_sign_source(after, sides[key_arn], key_arn)
+        if source is None and not unknown_keys:
+            blocked.append(key_arn)
+            print('  ✗ MFA ありでも kms:Sign が許可されません')
+        elif source == 'key':
+            print('  - MFA ありの許可は鍵側（キーポリシー／グラント）にあります（simulate は鍵側を評価しないため、表では拒否と出ます）')
+        side_attention = print_key_side(sides[key_arn], after, key_arn)
+        attention = attention or side_attention or bool(remaining) or source is None
+    if unknown_keys:
+        print(f'\n✗ MFA ありで署名できるかを確かめられません。{_unknown_keys_message(unknown_keys)}')
+    return blocked, attention
+
+
+def plan_require_mfa(
+    aws: AwsCli, user_name: str, current: Optional[Dict[str, Any]], desired: Dict[str, Any], key_arns: Sequence[str]
+) -> Plan:
+    """登録用ポリシーを外し（デバイスの登録は済んでいる）、拒否のポリシーを付ける。この順に適用する。"""
+    plan = Plan()
+    if get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME) is not None:
+        plan.add(
+            f'{REGISTRATION_POLICY_NAME}（MFA 登録用）を外す（MFA デバイスの登録は済んでいて、'
+            '残すと期限まではアクセスキーだけで別のデバイスを追加できる）',
+            delete_policy(aws, user_name, REGISTRATION_POLICY_NAME),
+        )
+    label = f'{REQUIRE_MFA_POLICY_NAME}（MFA が無い・1時間を超えた署名を拒否）'
+    if current == desired:
+        plan.keep(label)
+        return plan
+    added = sorted(set(key_arns) - set(_denied_key_arns_of(current or {})))
+    verb = '付ける' if current is None else '更新する' + (f'（鍵を追加: {", ".join(added)}）' if added else '')
+    plan.add(f'{label}を{verb}', put_policy(aws, user_name, REQUIRE_MFA_POLICY_NAME, desired))
+    return plan
+
+
+def require_confirm_message(account: str) -> str:
+    """ウォレット側で MFA が設定済みかは AWS から見えないので、確認のプロンプトで念を押す。"""
+    return (
+        '適用すると、MFA を設定していない N Suite のウォレットでは署名できなくなります。\n'
+        '署名者が使うすべての PC・ブラウザの N Suite のウォレットで、「N Cloud Key 管理」の各鍵に'
+        '「MFA 設定済み」と出ていることを確かめましたか。\n'
+        f'AWS アカウント {account} に上記を適用します。続けますか'
+    )
+
+
+def print_limit_exceeded(user_name: str) -> None:
+    print(
+        f'\n✗ インラインポリシーの合計が上限（空白を除いて {INLINE_POLICY_LIMIT} 文字）を超えるため、'
+        f'{REQUIRE_MFA_POLICY_NAME} を付けられませんでした。不要なインラインポリシーを外すか、'
+        '鍵を分けて別の IAM ユーザーにしてください。いまのインラインポリシーは次のコマンドで確かめられます:\n'
+        f'    aws iam list-user-policies --user-name {user_name}'
+    )
+
+
+def print_require_done(user_name: str, key_arns: Sequence[str]) -> None:
+    keys = ' '.join(f'--key-arn {key_arn}' for key_arn in key_arns)
+    print(
+        '\n元に戻すときは、次のコマンドで外します:\n'
+        f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REQUIRE_MFA_POLICY_NAME}\n'
+        'IAM の反映には1分ほどかかることがあります。反映後に check で確かめてください:\n'
+        f'    python3 nsuite_kms_mfa.py check --user {user_name} {keys}'
+    )
+
+
+def code_mfa_devices(devices: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """6桁のコードを出せる MFA デバイス（仮想 MFA・ハードウェア TOTP）。
+
+    FIDO セキュリティキー（シリアルが :u2f/）は GetSessionToken の MFA に使えないため、N Suite のウォレットでは使えない。
+    """
+    return [d for d in devices if ':u2f/' not in str(d.get('SerialNumber', ''))]
+
+
+def print_no_code_mfa_device(user_name: str, has_fido: bool) -> None:
+    if has_fido:
+        print(
+            f'{user_name} の MFA デバイスは FIDO セキュリティキーだけです。FIDO は N Suite のウォレットの MFA に使えず、'
+            'このまま MFA を必須にすると署名できなくなるため、何も変更せずに止めました。\n'
+            'IAM コンソールで仮想 MFA デバイスを追加し、署名者が N Suite のウォレットで「ARN を入力」で設定してから、'
+            'もう一度実行してください'
+        )
+        return
+    print(
+        f'{user_name} には MFA デバイスがありません。このまま MFA を必須にすると署名できなくなるため、何も変更せずに止めました。\n'
+        '次のコマンドで MFA の登録を許可し、署名者が N Suite のウォレットで MFA を設定してから、もう一度実行してください:\n'
+        f'    python3 nsuite_kms_mfa.py allow-mfa-registration --user {user_name} --hours 1'
+    )
+
+
+def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
+    """既存の署名者を MFA 必須にする。適用する前に、付けた後の判定を simulate で求めて見せる。"""
+    for key_arn in args.key_arn:
+        validate_signing_key(aws, key_arn)
+    identity = get_identity(aws)
+    user = get_user(aws, args.user)
+    if user is None:
+        raise UsageError(f'IAM ユーザー {args.user} が見つかりません')
+    devices = list_mfa_devices(aws, args.user)
+    if not code_mfa_devices(devices):
+        print_no_code_mfa_device(args.user, bool(devices))
+        return EXIT_ATTENTION
+    user_arn = user['Arn']
+    current = get_inline_policy(aws, args.user, REQUIRE_MFA_POLICY_NAME)
+    desired = build_require_mfa_policy(sorted(set(_denied_key_arns_of(current or {})) | set(args.key_arn)))
+    before, unknown_before = simulate_states(aws, user_arn, args.key_arn, now)
+    after, unknown_after = simulate_states(aws, user_arn, args.key_arn, now, [desired])
+    sides = {key_arn: read_key_side(aws, key_arn, user_arn) for key_arn in args.key_arn}
+    unknown_keys = sorted(set(unknown_before) | set(unknown_after))
+    blocked, attention = report_require_preview(args.key_arn, before, after, sides, unknown_keys)
+    if blocked:
+        keys = ' '.join(f'--key-arn {key_arn}' for key_arn in blocked)
+        print(
+            '\n何も変更せずに止めました。require-mfa は拒否を足すだけなので、MFA ありの許可が無いまま適用すると、'
+            '誰も署名できなくなります。先に onboard で MFA 条件付きの許可を付けてください:\n'
+            f'    python3 nsuite_kms_mfa.py onboard --user {args.user} {keys} --dry-run'
+        )
+        return EXIT_ATTENTION
+    result = EXIT_ATTENTION if attention else EXIT_OK
+    plan = plan_require_mfa(aws, args.user, current, desired, args.key_arn)
+    print('\n実行内容:' + ('（--dry-run のため変更しません）' if args.dry_run else ''))
+    plan.show()
+    if args.dry_run or not plan.steps:
+        if not plan.steps:
+            print('変えるものはありません')
+        return result
+    if not args.yes and not confirm(require_confirm_message(identity['Account'])):
+        print('中止しました')
+        return EXIT_ATTENTION
+    try:
+        plan.apply()
+    except AwsError as error:
+        if error.code != 'LimitExceeded':
+            raise
+        print_limit_exceeded(args.user)
+        return EXIT_ERROR
+    print_require_done(args.user, args.key_arn)
+    return result
 
 
 # ---------------------------------------------------------------- 入口
@@ -788,11 +1175,19 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument('--dry-run', action='store_true', help='作るもの・変えるものを表示するだけ')
     onboard.add_argument('--yes', action='store_true', help='確認を省略する')
 
-    extend = sub.add_parser('extend-registration', help='MFA 登録用ポリシーの期限を延ばす')
-    extend.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
-    extend.add_argument('--hours', type=float, default=1, help='今から何時間後を期限にするか（既定 1）')
-    extend.add_argument('--dry-run', action='store_true', help='表示するだけ')
-    extend.add_argument('--yes', action='store_true', help='確認を省略する')
+    allow = sub.add_parser(
+        'allow-mfa-registration', help='署名者が N Suite のウォレットで MFA を登録できるように、登録用ポリシーを期限付きで付ける'
+    )
+    allow.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
+    allow.add_argument('--hours', type=float, default=1, help='今から何時間、登録を許可するか（既定 1）')
+    allow.add_argument('--dry-run', action='store_true', help='表示するだけ')
+    allow.add_argument('--yes', action='store_true', help='確認を省略する')
+
+    require = sub.add_parser('require-mfa', help='既存の署名者を、MFA なしでは署名できないようにする')
+    require.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
+    require.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
+    require.add_argument('--dry-run', action='store_true', help='いまと適用後の判定、変えるものを表示するだけ')
+    require.add_argument('--yes', action='store_true', help='確認を省略する')
     return parser
 
 
@@ -810,7 +1205,9 @@ def main(
             return run_check(client, args, current)
         if args.command == 'onboard':
             return run_onboard(client, args, current, confirm)
-        return run_extend_registration(client, args, current, confirm)
+        if args.command == 'require-mfa':
+            return run_require_mfa(client, args, current, confirm)
+        return run_allow_mfa_registration(client, args, current, confirm)
     except UsageError as error:
         print(f'エラー: {error}', file=sys.stderr)
         return EXIT_ERROR
