@@ -30,7 +30,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 
 | タグ | `nsuite_kms_mfa.py` の SHA-256 |
 |---|---|
-| `kms-mfa-v1.0.0` | `184c8f007db976896647995da0f0ec151ff3861ed4da115a4ddad43daef4df29` |
+| `kms-mfa-v1.0.0` | `7540e5d13c86ac33daa49d345160256863072ec92c9f32cf38ee2a4b32c7efe5` |
 
 4. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
 
@@ -110,11 +110,11 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ```
 鍵: arn:aws:kms:ap-northeast-1:123456789012:key/...
-  操作                長期キー        MFA なしのセッション  MFA あり（1時間以内）
-  kms:Sign          拒否（暗黙）      拒否（暗黙）        許可
-  kms:GetPublicKey  拒否（暗黙）      拒否（暗黙）        許可
-  kms:CreateGrant   拒否（暗黙）      拒否（暗黙）        拒否（暗黙）
-  kms:PutKeyPolicy  拒否（暗黙）      拒否（暗黙）        拒否（暗黙）
+  操作              長期キー        MFA なしのセッション    MFA あり（1時間以内）
+  kms:Sign          拒否（暗黙）    拒否（暗黙）            許可
+  kms:GetPublicKey  拒否（暗黙）    拒否（暗黙）            許可
+  kms:CreateGrant   拒否（暗黙）    拒否（暗黙）            拒否（暗黙）
+  kms:PutKeyPolicy  拒否（暗黙）    拒否（暗黙）            拒否（暗黙）
   ✓ IAM: MFA なしは拒否、MFA ありは許可
 ```
 
@@ -189,9 +189,9 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 
 ```
 鍵: arn:aws:kms:ap-northeast-1:123456789012:key/...
-  操作                        長期キー        MFA なしのセッション  MFA あり（1時間以内）
-  kms:Sign          いま      許可          許可            許可
-                    適用後     拒否（明示）      拒否（明示）        許可
+  操作                      長期キー        MFA なしのセッション    MFA あり（1時間以内）
+  kms:Sign          いま    許可            許可                    許可
+                    適用後  拒否（明示）    拒否（明示）            許可
   ...
 
 実行内容:（--dry-run のため変更しません）

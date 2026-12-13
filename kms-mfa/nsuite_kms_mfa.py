@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
@@ -554,15 +555,22 @@ def _decision_label(decision: Optional[str]) -> str:
     )
 
 
+def _pad(text: str, width: int) -> str:
+    """端末の表示幅（全角は2マス）で width マスになるまで右を空白で埋める。"""
+    shown = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+    return text + ' ' * max(width - shown, 0)
+
+
 def print_decision_table(key_arn: str, columns: Sequence[Tuple[str, Decisions]]) -> None:
     """simulate の判定の表。columns が2つ以上なら（いま／適用後）、操作ごとに行を並べる。"""
     width = 8 if len(columns) > 1 else 0
-    print(f'  {"操作":<18}{"":<{width}}{"長期キー":<12}{"MFA なしのセッション":<14}MFA あり（1時間以内）')
+    # 幅は端末のマス数。判定で最も長い「拒否（明示）」が12マス、見出し「MFA なしのセッション」が20マス
+    print(f'  {_pad("操作", 18)}{_pad("", width)}{_pad("長期キー", 16)}{_pad("MFA なしのセッション", 24)}MFA あり（1時間以内）')
     for action in CHECK_ACTIONS:
         for index, (label, decisions) in enumerate(columns):
             labels = [_decision_label(decisions[state].get((key_arn, action))) for state in MFA_STATES]
             name = action if index == 0 else ''
-            print(f'  {name:<18}{label:<{width}}{labels[0]:<12}{labels[1]:<14}{labels[2]}')
+            print(f'  {_pad(name, 18)}{_pad(label, width)}{_pad(labels[0], 16)}{_pad(labels[1], 24)}{labels[2]}')
 
 
 def print_key_side(side: KeySide, decisions: Decisions, key_arn: str) -> bool:

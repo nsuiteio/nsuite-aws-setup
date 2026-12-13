@@ -1270,6 +1270,43 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
+def display_offsets(line: str) -> List[int]:
+    """2つ以上の空白で区切った各セルが、端末で何マス目から始まるか（全角は2マス）。"""
+    import re
+    import unicodedata
+
+    def width(text: str) -> int:
+        return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+    return [width(line[:m.start()]) for m in re.finditer(r'(?<=  )\S|^\S', line)]
+
+
+class DecisionTableTest(unittest.TestCase):
+    KEY = 'arn:aws:kms:ap-northeast-1:123456789012:key/k'
+
+    def table(self, columns: List[Tuple[str, Any]]) -> List[str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            tool.print_decision_table(self.KEY, columns)
+        return out.getvalue().splitlines()
+
+    def decisions(self, value: str) -> Any:
+        return {state: {(self.KEY, a): value for a in tool.CHECK_ACTIONS} for state in tool.MFA_STATES}
+
+    def test_全角の判定が混ざっても列の開始位置が端末上でそろう(self) -> None:
+        lines = self.table([('いま', self.decisions('allowed')), ('適用後', self.decisions('explicitDeny'))])
+        header = display_offsets(lines[0])
+        for line in lines[1:]:
+            # 判定の3列（長期キー・MFA なし・MFA あり）が、見出しと同じマスから始まることを確かめる
+            self.assertEqual(display_offsets(line)[-3:], header[-3:], line)
+
+    def test_列が1つでも列の開始位置がそろう(self) -> None:
+        lines = self.table([('', self.decisions('implicitDeny'))])
+        header = display_offsets(lines[0])
+        for line in lines[1:]:
+            self.assertEqual(display_offsets(line), header, line)
+
+
 class AwsCliTest(unittest.TestCase):
     def test_パラメータはcli_input_jsonで渡しエラーコードを取り出す(self) -> None:
         recorded: List[List[str]] = []
