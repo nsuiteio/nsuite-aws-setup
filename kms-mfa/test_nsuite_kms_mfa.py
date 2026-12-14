@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
@@ -1348,23 +1347,6 @@ class VersionTest(unittest.TestCase):
 
     def test_版はセマンティックバージョニングの形(self) -> None:
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
-
-
-class ReadmeDigestTest(unittest.TestCase):
-    """README に載せる SHA-256 は、Release の添付ファイルとは別の経路で顧客が照合するための値。"""
-
-    def test_READMEのSHA256は配布するファイルと一致する(self) -> None:
-        folder = os.path.dirname(os.path.abspath(tool.__file__))
-        with open(os.path.join(folder, 'nsuite_kms_mfa.py'), 'rb') as source:
-            digest = hashlib.sha256(source.read()).hexdigest()
-        with open(os.path.join(folder, 'README.md'), encoding='utf-8') as readme:
-            text = readme.read()
-        self.assertIn(
-            f'| `kms-mfa-v{tool.VERSION}` | `{digest}` |',
-            text,
-            'nsuite_kms_mfa.py を変えたら、README の「公開している SHA-256」の表を '
-            f'kms-mfa-v{tool.VERSION} / {digest} に直す',
-        )
 
 
 class AwsCliMissingTest(unittest.TestCase):

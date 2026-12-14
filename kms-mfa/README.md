@@ -8,7 +8,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 - 変更を伴うコマンドは `--dry-run` で、作るもの・変えるものを先に表示できる
 - 何度流しても同じ結果になる。既にあるものは作り直さず「変更なし」と表示する
 
-## ダウンロードと検証（AWS CloudShell）
+## ダウンロード（AWS CloudShell）
 
 1. AWS コンソールで、IAM を管理できる権限でサインインし、CloudShell を開く
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
@@ -18,23 +18,9 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
-3. **実行する前に、ファイルが公開されているものと同じか確かめる**。手元のファイルの値が、下の「公開している SHA-256」の表の値と一致しなければ、実行せずに中止する
+3. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
 
-   ```bash
-   sha256sum nsuite_kms_mfa.py
-   ```
-
-   表の値は、Release の添付ファイルとは別にこのリポジトリの `main` に置いている。Release の添付ファイルだけが差し替えられても、この照合で気付ける（GitHub が Release に付ける `digest` は添付ファイルと一緒に変わるので、照合には使わない）
-
-### 公開している SHA-256
-
-| タグ | `nsuite_kms_mfa.py` の SHA-256 |
-|---|---|
-| `kms-mfa-v1.0.0` | `f334a3d551102770184cec44380ce2ddb2ac3302aac0ff0855d931bf7bcc13cc` |
-
-4. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
-
-インターネットに出られない環境では、取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置いてもよい（その場合も手順3で確かめる）。CloudShell 以外で使う場合は、`--profile <プロファイル名>` を付ける（サブコマンドの前に書く）。
+インターネットに出られない環境では、取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置いてもよい。CloudShell 以外で使う場合は、`--profile <プロファイル名>` を付ける（サブコマンドの前に書く）。
 
 ## 使う流れ
 
@@ -240,7 +226,7 @@ python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> -
 
 ### リリース
 
-1. `nsuite_kms_mfa.py` の `VERSION` を上げ、README の「公開している SHA-256」の表にその版の行を足す PR をマージする（値は `sha256sum kms-mfa/nsuite_kms_mfa.py`。表と合わなければテストが失敗する。公開済みの版の行は消さない）
+1. `nsuite_kms_mfa.py` の `VERSION` を上げる PR をマージする（公開済みの版は出し直せないので、ツールを変えたら必ず上げる）
 2. GitHub の Actions で、ワークフロー「リリース」（`.github/workflows/kms-mfa-release.yml`）を「Run workflow」から、ブランチ `main` を選んで実行する
 3. ワークフローがテストを通し、同じ版のタグがまだ無いことを確かめてから、`VERSION` からタグ `kms-mfa-v<VERSION>` を付けて Release を作り、`nsuite_kms_mfa.py` を添付する。最後に、添付したファイルを取得し直して SHA-256 が `main` のファイルと一致することを確かめる
 
