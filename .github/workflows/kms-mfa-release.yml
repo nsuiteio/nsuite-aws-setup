@@ -30,8 +30,7 @@ jobs:
         with:
           python-version: '3.9'
 
-      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない。
-      # README の「公開している SHA-256」の表に VERSION の行が無ければ、ここで失敗する
+      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない
       - name: Run tests
         env:
           KMS_MFA_REQUIRE_AWS_CLI: '1'
@@ -51,7 +50,7 @@ jobs:
           echo "TAG=kms-mfa-v${version}" >> "$GITHUB_ENV"
           echo "出す版: ${version}"
 
-      # 公開済みの版を別の中身で出し直さない（README の表の値と食い違うため）
+      # 公開済みの版を別の中身で出し直さない
       - name: Check the tag does not exist
         run: |
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > /dev/null; then
@@ -66,7 +65,7 @@ jobs:
           gh release create "$TAG" kms-mfa/nsuite_kms_mfa.py \
             --target "$GITHUB_SHA" \
             --title "KMS MFA ツール ${VERSION}" \
-            --notes "使い方と、ダウンロードしたファイルの確かめ方は kms-mfa/README.md を参照してください。"
+            --notes "使い方は kms-mfa/README.md を参照してください。"
 
       # 添付されたファイルが、テストを通したファイルと同じかを確かめる
       - name: Verify the attached file
@@ -92,5 +91,5 @@ jobs:
             echo
             echo "- Release: ${url}"
             echo "- コミット: \`${GITHUB_SHA}\`"
-            echo "- \`nsuite_kms_mfa.py\` の SHA-256: \`$(sha256sum kms-mfa/nsuite_kms_mfa.py | cut -d' ' -f1)\`（README の表の値と同じ）"
+            echo "- \`nsuite_kms_mfa.py\` の SHA-256: \`$(sha256sum kms-mfa/nsuite_kms_mfa.py | cut -d' ' -f1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
