@@ -18,7 +18,8 @@
   D キーポリシーでユーザーを直接許可 … 長期キーで署名できる → check は注意
   E Sign のグラント              … 長期キーで署名できる → check は注意
   F 別名の条件（kms:ResourceAliases）で絞った許可 … 長期キーで署名できる → check は注意（判定に使えない条件キー）
-  G B と同じ署名者に require-mfa … 長期キー・MFA なしのセッションは拒否、MFA ありは許可 → check は OK
+  G B と同じ署名者（許可は全部の鍵）に require-mfa … 長期キー・MFA なしのセッションは拒否、MFA ありは許可 → check は OK。
+    --key-arn に指定していない鍵でも、MFA なしの署名が拒否される（simulate で確かめる）
   H D と同じ署名者に require-mfa … 同上（IAM の拒否がキーポリシーの直接許可に勝つこと）
   I E と同じ署名者に require-mfa … 同上（IAM の拒否がグラントに勝つこと）
   J MFA デバイスの無い署名者に require-mfa … 何も変更せずに止まる
@@ -445,11 +446,22 @@ class E2E:
         self.report.judge(f'{label} check（require-mfa の後）', code, out, truth, tool.EXIT_OK,
                           {'長期キー': DENIED, 'MFA なしのセッション': DENIED, 'MFA あり': ALLOWED})
 
+    def other_key_sign(self, user: str) -> Optional[str]:
+        """--key-arn に指定していない鍵での、長期キーの kms:Sign の判定（simulate は鍵が実在しなくても評価できる）。"""
+        other_key = self.key_arn.rsplit('/', 1)[0] + '/00000000-0000-0000-0000-000000000000'
+        decisions, _ = tool.simulate(self.admin.cli, self.user_arn(user), [other_key], 'absent', datetime.now(timezone.utc))
+        return decisions.get((other_key, 'kms:Sign'))
+
     def scenario_require_iam(self) -> None:
-        label = 'G MFA 条件なしの IAM ポリシー'
+        label = 'G MFA 条件なしの IAM ポリシー（全部の鍵）'
         print(f'\n{label} → require-mfa', flush=True)
-        user, creds = self.signer('g', self.sign_policy(None))
+        # 2026-12-14 の手動テストと同じ形。拒否を指定した鍵だけにすると、ほかの鍵が MFA なしで使えるまま残る
+        user, creds = self.signer('g', self.sign_policy(None, resource='*'))
+        before = self.other_key_sign(user)
         self.require_mfa(label, user, creds, self.enable_mfa(user), PROPAGATION_SECONDS)
+        after = self.other_key_sign(user)
+        self.report.add(f'{label} 指定していない鍵', before == 'allowed' and after == 'explicitDeny',
+                        f'長期キーの kms:Sign: require-mfa の前 {before}、後 {after}（allowed → explicitDeny のはず）')
 
     def scenario_require_key_policy(self) -> None:
         label = 'H キーポリシーでユーザーを直接許可'
