@@ -27,6 +27,9 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 VERSION = '1.0.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
+# 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
+LEGACY_REGISTRATION_POLICY_NAME = 'NWalletMfaRegistration'
+REGISTRATION_POLICY_NAMES = (REGISTRATION_POLICY_NAME, LEGACY_REGISTRATION_POLICY_NAME)
 # 既存の署名者を MFA 必須に切り替える拒否のポリシー（require-mfa が付ける）
 REQUIRE_MFA_POLICY_NAME = 'NsuiteRequireMfa'
 # IAM ユーザーのインラインポリシーの合計の上限（空白は数えない）
@@ -163,14 +166,16 @@ def build_kms_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
     }
 
 
-def build_require_mfa_policy(key_arns: Sequence[str]) -> Dict[str, Any]:
-    """MFA が無い、または MFA から1時間を超えたときに、署名とその迂回を拒否する。
+def build_require_mfa_policy() -> Dict[str, Any]:
+    """MFA が無い、または MFA から1時間を超えたときに、すべての鍵で署名とその迂回を拒否する。
 
     明示的な拒否は、許可がインライン・管理ポリシー・グループ・キーポリシー・グラントのどこにあっても優先されるため、
     既存の許可を探して直さずに済む。長期キーには MFA のキー自体が無いので、拒否側は BoolIfExists にする
     （許可側の Bool とは逆。Bool では長期キーを拒否できない）。公開鍵の取得は秘密ではないので拒否しない。
+    文面は固定で、README と nst-docs の手作業の手順で貼る JSON と同じ（鍵で絞ると、指定していない鍵が
+    MFA なしで使えるまま残り、手作業の結果とも食い違う）。
     """
-    statement = {'Effect': 'Deny', 'Action': list(BYPASS_ACTIONS), 'Resource': list(key_arns)}
+    statement = {'Effect': 'Deny', 'Action': list(BYPASS_ACTIONS), 'Resource': '*'}
     return {
         'Version': '2012-10-17',
         'Statement': [
@@ -628,42 +633,50 @@ def report_simulation(
     return False
 
 
-def _remove_registration_command(user_name: str) -> str:
-    return f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REGISTRATION_POLICY_NAME}'
+def _remove_registration_command(user_name: str, policy_name: str) -> str:
+    return f'    aws iam delete-user-policy --user-name {user_name} --policy-name {policy_name}'
 
 
 def report_registration_policy(aws: AwsCli, user_name: str, has_device: bool, now: datetime) -> bool:
-    """登録用ポリシーの期限を知らせ、注意があれば True を返す。
+    """登録用ポリシー（今の名前と、手作業の前の名前）の期限を知らせ、注意があれば True を返す。
 
     登録用ポリシーは MFA なしのアクセスキーに MFA デバイスの登録を許す。IAM ユーザーには MFA デバイスを複数登録
     できるため、本人の登録が済んだ後も期限内は、流出したアクセスキーだけで別のデバイスを足して署名できる。
     """
-    try:
-        policy = get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME)
-    except AwsError as error:
-        print(
-            f'  ✗ {REGISTRATION_POLICY_NAME}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}。'
-            '期限が切れているかを確かめられません'
-        )
-        return True
-    if policy is None:
-        return False
+    attention = False
+    for policy_name in REGISTRATION_POLICY_NAMES:
+        try:
+            policy = get_inline_policy(aws, user_name, policy_name)
+        except AwsError as error:
+            print(
+                f'  ✗ {policy_name}: 読めませんでした（iam:GetUserPolicy の権限が要ります）: {error.code}。'
+                '期限が切れているかを確かめられません'
+            )
+            return True
+        if policy is not None:
+            attention = _report_registration(user_name, policy_name, policy, has_device, now) or attention
+    return attention
+
+
+def _report_registration(
+    user_name: str, policy_name: str, policy: Dict[str, Any], has_device: bool, now: datetime
+) -> bool:
     deadline = registration_deadline_of(policy)
     if deadline is None:
         print(
-            f'  ✗ {REGISTRATION_POLICY_NAME}: 期限を読み取れません。無期限で MFA デバイスを登録できる状態の'
+            f'  ✗ {policy_name}: 期限を読み取れません。無期限で MFA デバイスを登録できる状態の'
             'おそれがあります。登録が済んでいれば次のコマンドで外し、まだなら allow-mfa-registration で付け直してください\n'
-            + _remove_registration_command(user_name)
+            + _remove_registration_command(user_name, policy_name)
         )
         return True
     if parse_deadline(deadline) <= now:
         return False
-    print(f'{REGISTRATION_POLICY_NAME}: 期限 {format_jst(deadline)} まで有効')
+    print(f'{policy_name}: 期限 {format_jst(deadline)} まで有効')
     if not has_device:
         return False
     print(
         '  ✗ MFA デバイスの登録が済んでいるのに、登録用ポリシーが期限内です。期限まではアクセスキーだけで別の '
-        'MFA デバイスを追加できます。次のコマンドで外してください\n' + _remove_registration_command(user_name)
+        'MFA デバイスを追加できます。次のコマンドで外してください\n' + _remove_registration_command(user_name, policy_name)
     )
     return True
 
@@ -691,7 +704,7 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
 
     print(
         '\n※ simulate-principal-policy はユーザー・グループのポリシーとアクセス許可の境界を評価します。'
-        'キーポリシーとグラントは上の「!」で別に確かめています。'
+        'キーポリシーとグラントは別に読み、MFA なしの経路があれば「!」で示します。'
         'iam:PutUserPolicy や sts:AssumeRole など IAM 全般の権限昇格は確かめていません。'
         '最終的な確認は、N Suite のウォレットの「N Cloud Key 管理」の警告（DryRun の署名）で行えます。'
     )
@@ -991,13 +1004,6 @@ def run_allow_mfa_registration(aws: AwsCli, args: argparse.Namespace, now: datet
     return EXIT_OK
 
 
-def _denied_key_arns_of(policy: Dict[str, Any]) -> List[str]:
-    for statement in _as_list(policy.get('Statement')):
-        if statement.get('Sid') == 'NsuiteDenyWithoutMfa':
-            return [str(arn) for arn in _as_list(statement.get('Resource'))]
-    return []
-
-
 def delete_policy(aws: AwsCli, user_name: str, policy_name: str) -> Callable[[], None]:
     def action() -> None:
         aws.call('iam', 'delete-user-policy', {'UserName': user_name, 'PolicyName': policy_name})
@@ -1030,31 +1036,37 @@ def report_require_preview(
     return blocked, attention
 
 
-def plan_require_mfa(
-    aws: AwsCli, user_name: str, current: Optional[Dict[str, Any]], desired: Dict[str, Any], key_arns: Sequence[str]
-) -> Plan:
-    """登録用ポリシーを外し（デバイスの登録は済んでいる）、拒否のポリシーを付ける。この順に適用する。"""
+def plan_require_mfa(aws: AwsCli, user_name: str, current: Optional[Dict[str, Any]], desired: Dict[str, Any]) -> Plan:
+    """登録用ポリシーを外し（デバイスの登録は済んでいる）、拒否のポリシーを付ける。この順に適用する。
+
+    拒否のポリシーは固定の文面なので、違っていれば（鍵を指定した前の形を含む）そのまま置き換える。
+    """
     plan = Plan()
-    if get_inline_policy(aws, user_name, REGISTRATION_POLICY_NAME) is not None:
-        plan.add(
-            f'{REGISTRATION_POLICY_NAME}（MFA 登録用）を外す（MFA デバイスの登録は済んでいて、'
-            '残すと期限まではアクセスキーだけで別のデバイスを追加できる）',
-            delete_policy(aws, user_name, REGISTRATION_POLICY_NAME),
-        )
-    label = f'{REQUIRE_MFA_POLICY_NAME}（MFA が無い・1時間を超えた署名を拒否）'
+    for policy_name in REGISTRATION_POLICY_NAMES:
+        if get_inline_policy(aws, user_name, policy_name) is not None:
+            plan.add(
+                f'{policy_name}（MFA 登録用）を外す（MFA デバイスの登録は済んでいて、'
+                '残すと期限まではアクセスキーだけで別のデバイスを追加できる）',
+                delete_policy(aws, user_name, policy_name),
+            )
+    label = f'{REQUIRE_MFA_POLICY_NAME}（MFA が無い・1時間を超えた署名を、すべての鍵で拒否）'
     if current == desired:
         plan.keep(label)
         return plan
-    added = sorted(set(key_arns) - set(_denied_key_arns_of(current or {})))
-    verb = '付ける' if current is None else '更新する' + (f'（鍵を追加: {", ".join(added)}）' if added else '')
+    verb = '付ける' if current is None else '更新する'
     plan.add(f'{label}を{verb}', put_policy(aws, user_name, REQUIRE_MFA_POLICY_NAME, desired))
     return plan
 
 
 def require_confirm_message(account: str) -> str:
-    """ウォレット側で MFA が設定済みかは AWS から見えないので、確認のプロンプトで念を押す。"""
+    """ウォレット側で MFA が設定済みかは AWS から見えないので、確認のプロンプトで念を押す。
+
+    拒否はすべての鍵に掛かるため、同じ IAM ユーザーのアクセスキーを使うほかの署名も止まることを伝える。
+    """
     return (
-        '適用すると、MFA を設定していない N Suite のウォレットでは署名できなくなります。\n'
+        '適用すると、この IAM ユーザーは、どの KMS 鍵でも MFA なしでは署名できなくなります\n'
+        '（N Suite のウォレット以外で同じアクセスキーを使っている署名と、N Suite モバイルアプリを含みます。\n'
+        '　モバイルアプリで同じ IAM ユーザーを使っているなら、先に IAM ユーザーを分けてください）。\n'
         '署名者が使うすべての PC・ブラウザの N Suite のウォレットで、「N Cloud Key 管理」の各鍵に'
         '「MFA 設定済み」と出ていることを確かめましたか。\n'
         f'AWS アカウント {account} に上記を適用します。続けますか'
@@ -1064,8 +1076,8 @@ def require_confirm_message(account: str) -> str:
 def print_limit_exceeded(user_name: str) -> None:
     print(
         f'\n✗ インラインポリシーの合計が上限（空白を除いて {INLINE_POLICY_LIMIT} 文字）を超えるため、'
-        f'{REQUIRE_MFA_POLICY_NAME} を付けられませんでした。不要なインラインポリシーを外すか、'
-        '鍵を分けて別の IAM ユーザーにしてください。いまのインラインポリシーは次のコマンドで確かめられます:\n'
+        f'{REQUIRE_MFA_POLICY_NAME} を付けられませんでした。不要なインラインポリシーを外してください。'
+        'いまのインラインポリシーは次のコマンドで確かめられます:\n'
         f'    aws iam list-user-policies --user-name {user_name}'
     )
 
@@ -1118,7 +1130,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
         return EXIT_ATTENTION
     user_arn = user['Arn']
     current = get_inline_policy(aws, args.user, REQUIRE_MFA_POLICY_NAME)
-    desired = build_require_mfa_policy(sorted(set(_denied_key_arns_of(current or {})) | set(args.key_arn)))
+    desired = build_require_mfa_policy()
     before, unknown_before = simulate_states(aws, user_arn, args.key_arn, now)
     after, unknown_after = simulate_states(aws, user_arn, args.key_arn, now, [desired])
     sides = {key_arn: read_key_side(aws, key_arn, user_arn) for key_arn in args.key_arn}
@@ -1133,7 +1145,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
         )
         return EXIT_ATTENTION
     result = EXIT_ATTENTION if attention else EXIT_OK
-    plan = plan_require_mfa(aws, args.user, current, desired, args.key_arn)
+    plan = plan_require_mfa(aws, args.user, current, desired)
     print('\n実行内容:' + ('（--dry-run のため変更しません）' if args.dry_run else ''))
     plan.show()
     if args.dry_run or not plan.steps:

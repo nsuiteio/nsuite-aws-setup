@@ -51,6 +51,10 @@ KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で�
 
 **手順4より前に6を実行すると、MFA を設定していない環境では署名もアドレスの取得もできなくなる。** `require-mfa` が止められるのは MFA デバイスが1台も無いときだけで、N Suite のウォレット側の設定は AWS からは見えない。手順1〜4の間は今まで通り MFA なしでも署名できる。
 
+**`require-mfa` のあとは、その IAM ユーザーはどの KMS 鍵でも MFA なしでは署名できない。** AWS は MFA の有無をアクセスキー（IAM ユーザー）単位で判定するため、同じ IAM ユーザーを N Suite モバイルアプリ（MFA に未対応）やほかの署名に使っていると、それも止まる。その場合は、手順2より前に IAM ユーザーを分ける。
+
+手順5・6は、IAM コンソールで `NsuiteRequireMfa`（下の `require-mfa` の JSON）をインラインポリシーとして貼っても同じ結果になる（nst-docs の手作業の手順はこの JSON を写している）。
+
 ## MFA の条件
 
 署名者の KMS の許可には、次の条件を付ける（`onboard` が付ける `NsuiteKmsSign` にも入っている）。
@@ -65,7 +69,7 @@ KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で�
 - `aws:MultiFactorAuthAge` は **3600 以上**にする。N Suite のウォレットは一時認証情報を1時間で取得するため、短くすると途中で署名が拒否される
 - `Bool` を使う。`BoolIfExists` は、長期のアクセスキー（MFA のキーが無いリクエスト）を素通りさせる
 - MFA を強制する Deny ポリシーを使う場合は、`sts:GetSessionToken` を除外する（除外しないと N Suite のウォレットが一時認証情報を取得できない）。`require-mfa` が付ける拒否は KMS の操作だけなので、この心配は無い
-- 既に使っている署名者は、既存の許可に条件を書き足すより、`require-mfa` で拒否を足すほうが確実（許可がインライン・管理ポリシー・グループ・キーポリシー・グラントのどこにあっても、明示的な拒否が優先される）
+- 既に使っている署名者は、既存の許可に条件を書き足すより、`require-mfa` で拒否を足すほうが確実（許可がインライン・管理ポリシー・グループ・キーポリシー・グラントのどこにあっても、どの鍵でも、明示的な拒否が優先される）
 
 ## 使い方
 
@@ -75,6 +79,7 @@ KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で�
 python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-arn <KMS 鍵の ARN>
 ```
 
+- 判定するのは `--key-arn` で指定した鍵だけ（複数指定できる）。N Suite のウォレットは使えるすべての鍵で MFA なしの署名を試して警告するので、ウォレットで使う鍵はすべて指定する。`require-mfa` の後は拒否がすべての鍵に掛かるため、指定した鍵の結果がほかの鍵にも当てはまる
 - IAM のポリシーシミュレーター（`simulate-principal-policy`）で、次の3つの状態の判定を並べて表示する
   - **長期キー**: MFA のコンテキストキー自体を渡さない（長期のアクセスキーで呼んだときと同じ）
   - **ＭＦＡなし**（MFA なしのセッション）: `aws:MultiFactorAuthPresent=false`（MFA なしで `GetSessionToken` した一時認証情報と同じ）
@@ -87,7 +92,7 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
   - ただし、IAM がその操作を長期キーと MFA なしのセッションの両方で**明示的に拒否**していれば（`require-mfa` の後）、注意にせず `-` で示す。IAM の明示的な拒否は、キーポリシーの直接許可とグラントより優先される（検証用アカウントで実際に署名して確かめた）
   - MFA ありの許可がキーポリシーやグラントにしか無い署名者は、表の「MFA あり」が「拒否（暗黙）」になる（ポリシーシミュレーターは鍵側を評価しない）。その場合は「MFA ありの許可は鍵側にあります」と示し、注意にはしない
 - **IAM のポリシーに、判定に使えていない条件キーがあれば注意にする**。ポリシーシミュレーターは値を知らない条件キー（`kms:ResourceAliases`・`aws:ResourceTag/...`・`aws:SourceIp` など）を不成立として扱うため、別名やタグで絞った許可は MFA の条件が無くても「拒否」と出る。どの文のキーかは分からないので、表示されたキーを使っている文に MFA の条件が付いているかを IAM コンソールで確かめる
-- MFA 登録用ポリシーが期限内なら、その期限を表示する。**MFA デバイスの登録が済んでいるのに期限内なら注意にする**（IAM ユーザーには MFA デバイスを複数登録できるため、期限まではアクセスキーだけで別のデバイスを追加できる）。表示された `aws iam delete-user-policy` で外す
+- MFA 登録用ポリシー（`NsuiteMfaRegistration`。手作業の手順が以前付けていた `NWalletMfaRegistration` も見る）が期限内なら、その期限を表示する。**MFA デバイスの登録が済んでいるのに期限内なら注意にする**（IAM ユーザーには MFA デバイスを複数登録できるため、期限まではアクセスキーだけで別のデバイスを追加できる）。表示された `aws iam delete-user-policy` で外す
 - 登録用ポリシーを読めないとき、期限の条件を読み取れないとき（無期限のおそれ）も注意にする
 - 終了コードは 0（MFA なしは拒否・MFA ありは許可・注意なし）か 1（それ以外）
 - **確かめないもの**: `iam:PutUserPolicy` で自分のポリシーを書き換える、`sts:AssumeRole` で MFA の無いロールに移る、といった IAM 全般の権限昇格
@@ -143,33 +148,46 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS 鍵の ARN>
 ```
 
-署名者に、インラインポリシー `NsuiteRequireMfa` を付ける。MFA が無いとき（長期キー・MFA なしのセッション）と、MFA から1時間を超えたときに、指定した鍵の `kms:Sign`・`kms:CreateGrant`・`kms:PutKeyPolicy` を拒否する。
+署名者に、インラインポリシー `NsuiteRequireMfa` を付ける。MFA が無いとき（長期キー・MFA なしのセッション）と、MFA から1時間を超えたときに、**すべての鍵**の `kms:Sign`・`kms:CreateGrant`・`kms:PutKeyPolicy` を拒否する。文面は固定で、手作業で切り替えるときに IAM コンソールで貼る JSON と同じ（テストで一致を確かめている）。
 
 ```json
 {
-  "Sid": "NsuiteDenyWithoutMfa",
-  "Effect": "Deny",
-  "Action": ["kms:Sign", "kms:CreateGrant", "kms:PutKeyPolicy"],
-  "Resource": ["<指定した鍵の ARN>"],
-  "Condition": { "BoolIfExists": { "aws:MultiFactorAuthPresent": "false" } }
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "NsuiteDenyWithoutMfa",
+      "Effect": "Deny",
+      "Action": ["kms:Sign", "kms:CreateGrant", "kms:PutKeyPolicy"],
+      "Resource": "*",
+      "Condition": { "BoolIfExists": { "aws:MultiFactorAuthPresent": "false" } }
+    },
+    {
+      "Sid": "NsuiteDenyOldMfa",
+      "Effect": "Deny",
+      "Action": ["kms:Sign", "kms:CreateGrant", "kms:PutKeyPolicy"],
+      "Resource": "*",
+      "Condition": { "NumericGreaterThan": { "aws:MultiFactorAuthAge": "3600" } }
+    }
+  ]
 }
 ```
-
-（もう1文は同じ操作を `"NumericGreaterThan": { "aws:MultiFactorAuthAge": "3600" }` で拒否する）
 
 - 既存の許可は書き換えない。明示的な拒否は、許可がどこにあっても優先されるため、許可を探して直さずに済む
 - 拒否側は `BoolIfExists` にする（長期のアクセスキーには MFA のキー自体が無いので、`Bool` では拒否できない）
 - `kms:GetPublicKey` は拒否しない（公開鍵は秘密ではない。MFA を設定していない N Suite のウォレットでもアドレスの取得は続けられる）
-- 拒否するのは指定した鍵だけ。同じユーザーをほかの用途（EBS の暗号化など）に使っていても止めない
+- **拒否はすべての鍵に掛かる**（ほかのアカウントの鍵も含む）。鍵で絞ると、指定していない鍵が MFA なしで使えるまま残り、N Suite のウォレットは「MFA なしで署名できます」と警告し続ける。そのため、同じ IAM ユーザーで次も MFA なしではできなくなる
+  - N Suite のウォレット以外の KMS 署名（N Suite モバイルアプリを含む）。先に IAM ユーザーを分ける
+  - KMS のグラント作成・キーポリシー変更（暗号化した EBS ボリュームの作成など、AWS のサービスが本人に代わって `CreateGrant` を呼ぶ操作を含む）
+- `--key-arn` はポリシーの中身には使わない。いまと適用後の判定を表示する鍵と、「適用すると MFA ありでも署名できなくなる」ときに止める確認の対象を指定する
 - **6桁のコードを出せる MFA デバイス（仮想 MFA など）が1台も無ければ、何も変えずに止める**（`allow-mfa-registration` を案内する）。FIDO セキュリティキーは N Suite のウォレットの MFA に使えないので数えない
 - 適用する前に、いまと適用後の判定を並べて表示する。適用後の判定は、付けるポリシーをポリシーシミュレーターに追加で渡して求める（IAM の反映を待たない。`--dry-run` でも出る）
 - 適用後に MFA ありでも署名できない鍵があれば、何も変えずに止める（拒否を足すだけなので、誰も署名できなくなる）。`onboard` で MFA 条件付きの許可を付けるよう案内する。MFA ありの許可がキーポリシーやグラントにしか無い署名者には適用する
-- 登録用ポリシー `NsuiteMfaRegistration` が残っていれば外す（MFA デバイスの登録は済んでいて、残すと期限まではアクセスキーだけで別のデバイスを追加できる）
-- 既に `NsuiteRequireMfa` があれば、指定した鍵を足す（消さない）。同じ内容なら「変更なし」
-- 確認のプロンプトで、署名者のすべての環境の N Suite のウォレットで「MFA 設定済み」になっているかを念押しする（AWS からは見えない）
+- 登録用ポリシー `NsuiteMfaRegistration`・`NWalletMfaRegistration` が残っていれば外す（MFA デバイスの登録は済んでいて、残すと期限まではアクセスキーだけで別のデバイスを追加できる）
+- 既に `NsuiteRequireMfa` があれば、同じ文面なら「変更なし」、違えば上の文面で更新する
+- 確認のプロンプトで、署名者のすべての環境の N Suite のウォレットで「MFA 設定済み」になっているかと、拒否がすべての鍵に掛かることを念押しする（ウォレットの設定は AWS からは見えない）
 - 終了コードは 0（適用後に MFA なしの経路が残らず、MFA ありで署名できる）か 1（それ以外・中止した）
 - 元に戻すときは、表示される `aws iam delete-user-policy --user-name <ユーザー名> --policy-name NsuiteRequireMfa` で外す
-- IAM ユーザーのインラインポリシーは合計 2,048 文字（空白を除く）まで。`NsuiteRequireMfa` は鍵1つで約610文字、1つ増えるごとに約170文字増える。超えたときは上限と、いまのインラインポリシーを確かめるコマンドを表示する
+- IAM ユーザーのインラインポリシーは合計 2,048 文字（空白を除く）まで。`NsuiteRequireMfa` は約410文字。超えたときは上限と、いまのインラインポリシーを確かめるコマンドを表示する
 
 出力例（`--dry-run`）:
 
@@ -182,7 +200,7 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 
 実行内容:（--dry-run のため変更しません）
   + NsuiteMfaRegistration（MFA 登録用）を外す（...）
-  + NsuiteRequireMfa（MFA が無い・1時間を超えた署名を拒否）を付ける
+  + NsuiteRequireMfa（MFA が無い・1時間を超えた署名を、すべての鍵で拒否）を付ける
 ```
 
 ## 実行に必要な権限

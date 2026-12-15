@@ -11,6 +11,7 @@ import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import nsuite_kms_mfa as tool
@@ -249,20 +250,28 @@ class BuildPolicyTest(unittest.TestCase):
 
 
 class BuildRequireMfaPolicyTest(unittest.TestCase):
-    def test_MFAが無いか1時間を超えたら抜け道になる3つの操作を拒否する(self) -> None:
-        policy = tool.build_require_mfa_policy([KEY_ARN])
+    def test_MFAが無いか1時間を超えたら抜け道になる3つの操作をすべての鍵で拒否する(self) -> None:
+        policy = tool.build_require_mfa_policy()
         without, old = policy['Statement']
         for statement in (without, old):
             with self.subTest(sid=statement['Sid']):
                 self.assertEqual(statement['Effect'], 'Deny')
                 self.assertEqual(statement['Action'], ['kms:Sign', 'kms:CreateGrant', 'kms:PutKeyPolicy'])
-                self.assertEqual(statement['Resource'], [KEY_ARN])
+                # 手作業で貼る JSON と同じ固定の文面にするため、鍵で絞らない
+                self.assertEqual(statement['Resource'], '*')
         # 長期キーには MFA のキー自体が無いので、拒否側は IfExists（Bool だと長期キーを拒否できない）
         self.assertEqual(without['Condition'], {'BoolIfExists': {'aws:MultiFactorAuthPresent': 'false'}})
         self.assertEqual(old['Condition'], {'NumericGreaterThan': {'aws:MultiFactorAuthAge': '3600'}})
 
     def test_公開鍵の取得は拒否しない(self) -> None:
-        self.assertNotIn('kms:GetPublicKey', json.dumps(tool.build_require_mfa_policy([KEY_ARN])))
+        self.assertNotIn('kms:GetPublicKey', json.dumps(tool.build_require_mfa_policy()))
+
+    def test_READMEに載せたJSONはツールが付けるポリシーと同じ(self) -> None:
+        # nst-docs の手作業の手順は README の JSON を写す。手作業とツールの結果が食い違わないようにここで止める
+        readme = (Path(__file__).parent / 'README.md').read_text(encoding='utf-8')
+        section = readme.split('### `require-mfa`', 1)[1]
+        block = section.split('```json\n', 1)[1].split('```', 1)[0]
+        self.assertEqual(json.loads(block), tool.build_require_mfa_policy())
 
 
 class KeySideSignTest(unittest.TestCase):
@@ -503,6 +512,21 @@ class CheckCommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('MFA デバイスを追加できます', out)
         self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NsuiteMfaRegistration', out)
+
+    def test_手作業で付けた前の名前の登録用ポリシーも期限内なら外し方を出す(self) -> None:
+        responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
+        responses[('iam', 'list-mfa-devices')] = {'MFADevices': [{'SerialNumber': f'arn:aws:iam::{ACCOUNT}:mfa/x'}]}
+        responses[('iam', 'get-user-policy')] = inline_policies(
+            {'NWalletMfaRegistration': tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')}
+        )
+        code, out = self.run_check(FakeAws(responses))
+        self.assertEqual(code, 1)
+        self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NWalletMfaRegistration', out)
+
+    def test_末尾の注記は鍵側の注意が無いときも通じる(self) -> None:
+        _, out = self.run_check(FakeAws(check_responses(no_mfa='implicitDeny', with_mfa='allowed')))
+        self.assertNotIn('上の「!」で別に確かめています', out)
+        self.assertIn('キーポリシーとグラントは別に読み、MFA なしの経路があれば「!」で示します', out)
 
     def test_期限が切れた登録用ポリシーはMFAデバイスがあっても注意しない(self) -> None:
         responses = check_responses(no_mfa='implicitDeny', with_mfa='allowed')
@@ -1128,7 +1152,7 @@ class RequireMfaTest(unittest.TestCase):
         aws = FakeAws(require_responses())
         code, out = self.run_require(aws, '--yes')
         self.assertEqual(code, 0)
-        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy([KEY_ARN]))
+        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy())
         self.assertIn(f'aws iam delete-user-policy --user-name {USER} --policy-name NsuiteRequireMfa', out)
         self.assertIn(f'check --user {USER} --key-arn {KEY_ARN}', out)
 
@@ -1144,7 +1168,7 @@ class RequireMfaTest(unittest.TestCase):
         aws = FakeAws(require_responses())
         self.run_require(aws, '--dry-run')
         inputs = [p.get('PolicyInputList') for s, o, p, _ in aws.calls if o == 'simulate-principal-policy']
-        expected = [json.dumps(tool.build_require_mfa_policy([KEY_ARN]))]
+        expected = [json.dumps(tool.build_require_mfa_policy())]
         self.assertEqual(inputs, [None, None, None, expected, expected, expected])
 
     def test_MFAデバイスが無ければ何もせず止めてallow_mfa_registrationを案内する(self) -> None:
@@ -1219,19 +1243,31 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(aws.params_of('iam', 'delete-user-policy'), {'UserName': USER, 'PolicyName': 'NsuiteMfaRegistration'})
 
     def test_既に同じ内容なら変更なし(self) -> None:
-        current = tool.build_require_mfa_policy([KEY_ARN])
+        current = tool.build_require_mfa_policy()
         aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NsuiteRequireMfa': current})}))
         code, out = self.run_require(aws, '--yes')
         self.assertEqual(code, 0)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
         self.assertIn('変更なし', out)
 
-    def test_既にある鍵の拒否は消さずに足す(self) -> None:
-        current = tool.build_require_mfa_policy([self.OTHER_KEY_ARN])
+    def test_鍵を指定した前の形があれば固定の文面で更新する(self) -> None:
+        current = tool.build_require_mfa_policy()
+        current['Statement'] = [{**st, 'Resource': [self.OTHER_KEY_ARN]} for st in current['Statement']]
         aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NsuiteRequireMfa': current})}))
         _, out = self.run_require(aws, '--yes')
-        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy(sorted([KEY_ARN, self.OTHER_KEY_ARN])))
+        self.assertEqual(self.put_policy(aws), tool.build_require_mfa_policy())
         self.assertIn('更新する', out)
+
+    def test_計画にすべての鍵で拒否すると出す(self) -> None:
+        _, out = self.run_require(FakeAws(require_responses()), '--dry-run')
+        self.assertIn('NsuiteRequireMfa（MFA が無い・1時間を超えた署名を、すべての鍵で拒否）を付ける', out)
+
+    def test_手作業で付けた前の名前の登録用ポリシーも外す(self) -> None:
+        registration = tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')
+        aws = FakeAws(require_responses({('iam', 'get-user-policy'): inline_policies({'NWalletMfaRegistration': registration})}))
+        code, _ = self.run_require(aws, '--yes')
+        self.assertEqual(code, 0)
+        self.assertEqual(aws.params_of('iam', 'delete-user-policy'), {'UserName': USER, 'PolicyName': 'NWalletMfaRegistration'})
 
     def test_確認のプロンプトでウォレットのMFA設定を念を押し断れば変更しない(self) -> None:
         aws = FakeAws(require_responses())
@@ -1241,6 +1277,9 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
         self.assertIn('MFA 設定済み', asked[0])
         self.assertIn(ACCOUNT, asked[0])
+        # 拒否はすべての鍵に掛かるので、同じ IAM ユーザーのほかの署名（モバイルアプリなど）も止まることを伝える
+        self.assertIn('どの KMS 鍵でも MFA なしでは署名できなくなります', asked[0])
+        self.assertIn('N Suite モバイルアプリ', asked[0])
 
     def test_インラインポリシーの上限で失敗したら上限と対処を出す(self) -> None:
         aws = FakeAws(require_responses({('iam', 'put-user-policy'): tool.AwsError('LimitExceeded', 'Maximum policy size')}))
@@ -1248,6 +1287,7 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('2,048', out)
         self.assertIn(f'aws iam list-user-policies --user-name {USER}', out)
+        self.assertNotIn('鍵を分けて', out)
 
     def test_ほかのAWSのエラーはそのまま失敗にする(self) -> None:
         aws = FakeAws(require_responses({('iam', 'put-user-policy'): tool.AwsError('AccessDenied', 'denied')}))
