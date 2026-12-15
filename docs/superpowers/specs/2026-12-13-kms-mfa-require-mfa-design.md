@@ -1,6 +1,6 @@
 # kms-mfa: 既存の署名者を MFA 必須に切り替える（設計）
 
-日付: 2026-12-13 / 対象: `kms-mfa/nsuite_kms_mfa.py`（未公開の v1.0.0 に含める）
+日付: 2026-12-13（2026-12-15 に拒否の範囲を「すべての鍵」に改めた。経緯は[2026-12-15 の設計](2026-12-15-kms-mfa-require-mfa-all-keys-design.md)） / 対象: `kms-mfa/nsuite_kms_mfa.py`（未公開の v1.0.0 に含める）
 
 ## 何のために
 
@@ -34,7 +34,7 @@ MFA 対応を出した時点の顧客は、全員が「MFA なしで署名でき
 
 - MFA デバイスが無い署名者に適用して、署名できなくする
 - 「✓」を出したのに、実際は MFA なしで署名できる
-- 署名に関係のない KMS の利用（EBS の暗号化など）を巻き込んで止める
+- `require-mfa` のあとも、指定していない鍵で MFA なしで署名できる
 
 ## 方式の比較
 
@@ -86,14 +86,14 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
       "Sid": "NsuiteDenyWithoutMfa",
       "Effect": "Deny",
       "Action": ["kms:Sign", "kms:CreateGrant", "kms:PutKeyPolicy"],
-      "Resource": ["<指定した鍵の ARN>"],
+      "Resource": "*",
       "Condition": { "BoolIfExists": { "aws:MultiFactorAuthPresent": "false" } }
     },
     {
       "Sid": "NsuiteDenyOldMfa",
       "Effect": "Deny",
       "Action": ["kms:Sign", "kms:CreateGrant", "kms:PutKeyPolicy"],
-      "Resource": ["<指定した鍵の ARN>"],
+      "Resource": "*",
       "Condition": { "NumericGreaterThan": { "aws:MultiFactorAuthAge": "3600" } }
     }
   ]
@@ -103,8 +103,8 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 - 拒否する操作は `BYPASS_ACTIONS`（`check` が「MFA なしで許されると抜け道になる」と見ている3つ）。`kms:GetPublicKey` は拒否しない。公開鍵は秘密ではなく、拒否しなければ MFA 未設定のウォレットでもアドレスの取得は続けられる
 - 拒否側は `BoolIfExists`。長期のアクセスキーには MFA のキー自体が無いので、`Bool` では拒否が掛からない（許可側が `Bool` なのと逆）
 - 2文目で、MFA から1時間を超えたセッションを拒否する。`onboard` の許可（`MultiFactorAuthAge <= 3600`）と同じ境界
-- `Resource` は指定した鍵だけ。`*` にすると、その IAM ユーザーが他の用途（EBS の暗号化など、AWS のサービスが本人に代わって `CreateGrant` を呼ぶもの）に使っているとき、それを止めてしまう
-- 既に `NsuiteRequireMfa` があれば、その鍵に指定した鍵を足す（消さない。`onboard` の `NsuiteKmsSign` と同じ扱い）。同じ内容なら「変更なし」
+- `Resource` は `*`（すべての鍵）。文面は固定で、手作業で貼る JSON と同じ。`--key-arn` は判定の表と「署名できなくなる」確認にだけ使う。同じ IAM ユーザーを他の用途（EBS の暗号化など、AWS のサービスが本人に代わって `CreateGrant` を呼ぶもの）にも使っていると、それも MFA 必須になる。確認のプロンプトとドキュメントに書く
+- 既に `NsuiteRequireMfa` があれば、内容が同じなら「変更なし」、違えば固定の文面で更新する
 
 ### 流れ
 
@@ -145,8 +145,8 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 
 ### エラー
 
-- `put-user-policy` が `LimitExceeded` で失敗したとき: インラインポリシーの合計が 2,048 文字（空白を除く）を超えている。上限と、いまあるインラインポリシーの名前を表示し、不要なものを外すか、鍵を分けて別の IAM ユーザーにするよう案内する
-  - 実測（鍵 ARN 75 文字）: `NsuiteRequireMfa` は鍵1つで 約610文字、1つ増えるごとに 約170文字。`NsuiteKmsSign` と両方ある署名者は、鍵5つで 約2,190文字になり超える。`NsuiteRequireMfa` だけの既存の署名者は、鍵8つで 約1,780文字（本人の他のインラインポリシーと合算される）
+- `put-user-policy` が `LimitExceeded` で失敗したとき: インラインポリシーの合計が 2,048 文字（空白を除く）を超えている。上限と、いまあるインラインポリシーの名前を表示し、不要なものを外すよう案内する
+  - `NsuiteRequireMfa` は固定の長さ（空白を除いて約410文字）。本人の他のインラインポリシーと合算される
 
 ## `check` の変更
 
@@ -202,7 +202,7 @@ B. 既存の署名者を MFA 必須に切り替える: 署名者がウォレッ�
 Claude が決めたこと（読んで違えば直す）:
 
 - コマンド名 `require-mfa`、ポリシー名 `NsuiteRequireMfa`
-- 拒否の範囲は指定した鍵だけ（`*` にしない）
+- （2026-12-15 に田中さんの判断で変更）拒否の範囲はすべての鍵（`*`）
 - `kms:GetPublicKey` は拒否しない
 - 許可がキーポリシーの直接許可やグラントにしか無い署名者も `require-mfa` の対象にする
 - MFA デバイスが無いときに止め、飛ばすオプションを作らない
