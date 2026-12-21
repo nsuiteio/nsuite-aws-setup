@@ -14,3 +14,7 @@ Thumbs.db
 
 # coverage の測定結果
 .coverage
+
+# Terraform（モジュールなので、ロックファイルは使う側のルートで持つ）
+.terraform/
+.terraform.lock.hcl

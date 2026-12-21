@@ -30,13 +30,30 @@ jobs:
         with:
           python-version: '3.9'
 
-      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない
+      # タグは Terraform のモジュールの参照にも使われるので、モジュールの文面の検証（test_terraform_contract.py）も走らせる
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）とモジュールの文面の検証を skip させない
       - name: Run tests
         env:
           KMS_MFA_REQUIRE_AWS_CLI: '1'
+          KMS_MFA_REQUIRE_TERRAFORM: '1'
         run: |
           aws --version
+          terraform version
           python -m unittest discover -s kms-mfa -v
+
+      # タグを付ける前に、モジュール自体のテストも通す（AWS には接続しない）
+      - name: Test the Terraform module
+        working-directory: kms-mfa/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
 
       # 以降のステップで使う版とタグを、VERSION から決める
       - name: Read VERSION
