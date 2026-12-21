@@ -1309,6 +1309,108 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
+def tagged_user(value: str = 'nsuite-kms-mfa-terraform') -> Dict[str, Any]:
+    """Terraform のモジュールで作った署名者（kms-mfa/terraform/main.tf のタグ）。"""
+    return {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/', 'Tags': [{'Key': 'ManagedBy', 'Value': value}]}}
+
+
+class TerraformManagedTest(unittest.TestCase):
+    """Terraform 管理の署名者の NsuiteKmsSign・NsuiteRequireMfa は、次の apply で戻されるので書き換えない。"""
+
+    OTHER_KEY_ARN = f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:key/0000aaaa-12ab-34cd-56ef-1234567890ab'
+
+    def run_main(self, aws: FakeAws, argv: List[str]) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True)
+        return code, out.getvalue()
+
+    def onboard_aws(self, user: Dict[str, Any]) -> FakeAws:
+        return FakeAws(onboard_responses({
+            ('iam', 'get-user'): user,
+            ('iam', 'get-user-policy'): inline_policies({'NsuiteKmsSign': tool.build_kms_policy([KEY_ARN])}),
+        }))
+
+    def test_onboardで鍵を足す計画なら何も変えずに止めkey_arnsを案内する(self) -> None:
+        for extra in (['--yes'], ['--dry-run']):
+            with self.subTest(extra=extra):
+                aws = self.onboard_aws(tagged_user())
+                code, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', self.OTHER_KEY_ARN, *extra])
+                self.assertEqual(code, 1)
+                self.assertEqual(set(aws.operations()) & MUTATING, set())
+                self.assertIn('Terraform', out)
+                self.assertIn('key_arns', out)
+
+    def test_onboardで鍵が同じならアクセスキーと登録用ポリシーは発行する(self) -> None:
+        aws = self.onboard_aws(tagged_user())
+        code, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
+        self.assertEqual(code, 0)
+        self.assertEqual([op for op in aws.operations() if op in MUTATING], ['iam put-user-policy', 'iam create-access-key'])
+        self.assertEqual(aws.params_of('iam', 'put-user-policy')['PolicyName'], 'NsuiteMfaRegistration')
+        self.assertIn('変更なし: NsuiteKmsSign', out)
+
+    def test_ManagedByの値が違えばTerraform管理とみなさない(self) -> None:
+        aws = self.onboard_aws(tagged_user('someone-else'))
+        code, _ = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', self.OTHER_KEY_ARN, '--yes'])
+        self.assertEqual(code, 0)
+        self.assertIn('NsuiteKmsSign', [p['PolicyName'] for s, o, p, _ in aws.calls if o == 'put-user-policy'])
+
+    def test_require_mfaで拒否を付ける計画なら判定は見せて何も変えずに止めrequire_mfaを案内する(self) -> None:
+        registration = tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')
+        for extra in (['--yes'], ['--dry-run']):
+            with self.subTest(extra=extra):
+                aws = FakeAws(require_responses({
+                    ('iam', 'get-user'): tagged_user(),
+                    ('iam', 'get-user-policy'): inline_policies({'NsuiteMfaRegistration': registration}),
+                }))
+                code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-arn', KEY_ARN, *extra])
+                self.assertEqual(code, 1)
+                self.assertEqual(set(aws.operations()) & MUTATING, set())
+                self.assertIn('適用後', out)
+                self.assertIn('require_mfa = true', out)
+
+    def test_onboardで鍵は同じだが文面が古ければ版をそろえるよう案内する(self) -> None:
+        # モジュールの ref と nsuite_kms_mfa.py の版がずれていると起きる。key_arns を書き足しても抜けられない
+        old = tool.build_kms_policy([KEY_ARN])
+        old['Statement'][1]['Action'] = ['kms:GetPublicKey', 'kms:Sign']
+        aws = FakeAws(onboard_responses({
+            ('iam', 'get-user'): tagged_user(),
+            ('iam', 'get-user-policy'): inline_policies({'NsuiteKmsSign': old}),
+        }))
+        code, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn(f'ref=kms-mfa-v{tool.VERSION}', out)
+        self.assertNotIn('key_arns に書き足して', out)
+
+    def test_require_mfaで拒否は付いているが文面が古ければ版をそろえるよう案内する(self) -> None:
+        old = tool.build_require_mfa_policy()
+        old['Statement'] = old['Statement'][:1]
+        aws = FakeAws(require_responses({
+            ('iam', 'get-user'): tagged_user(),
+            ('iam', 'get-user-policy'): inline_policies({'NsuiteRequireMfa': old}),
+        }))
+        code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn(f'ref=kms-mfa-v{tool.VERSION}', out)
+        self.assertNotIn('require_mfa = true にして', out)
+
+    def test_require_mfaでTerraformが拒否を付け済みなら登録用ポリシーだけ外す(self) -> None:
+        registration = tool.build_registration_policy(USER_ARN, '2099-01-01T00:00:00Z')
+        aws = FakeAws(require_responses({
+            ('iam', 'get-user'): tagged_user(),
+            ('iam', 'get-user-policy'): inline_policies({
+                'NsuiteRequireMfa': tool.build_require_mfa_policy(),
+                'NsuiteMfaRegistration': registration,
+            }),
+        }))
+        code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
+        self.assertEqual(code, 0)
+        self.assertEqual([op for op in aws.operations() if op in MUTATING], ['iam delete-user-policy'])
+        self.assertIn('変更なし', out)
+
+
 def column_prefixes(line: str) -> List[Tuple[int, int]]:
     """2つ以上の空白で区切った各セルの手前にある（半角の数, 全角の数）。全角スペースは全角に数える。
 

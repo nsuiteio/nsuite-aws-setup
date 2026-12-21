@@ -24,7 +24,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -32,6 +32,9 @@ LEGACY_REGISTRATION_POLICY_NAME = 'NWalletMfaRegistration'
 REGISTRATION_POLICY_NAMES = (REGISTRATION_POLICY_NAME, LEGACY_REGISTRATION_POLICY_NAME)
 # 既存の署名者を MFA 必須に切り替える拒否のポリシー（require-mfa が付ける）
 REQUIRE_MFA_POLICY_NAME = 'NsuiteRequireMfa'
+# Terraform のモジュール（kms-mfa/terraform）で作った署名者に付くタグ。NsuiteKmsSign・NsuiteRequireMfa を
+# このツールで書き換えると次の apply で戻されるため、付いていれば書き換えずに止める。値は main.tf と合わせる
+TERRAFORM_TAG = ('ManagedBy', 'nsuite-kms-mfa-terraform')
 # IAM ユーザーのインラインポリシーの合計の上限（空白は数えない）
 INLINE_POLICY_LIMIT = '2,048'
 # N Suite のウォレットは一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
@@ -400,6 +403,28 @@ def get_user(aws: AwsCli, user_name: str) -> Optional[Dict[str, Any]]:
         if error.code == 'NoSuchEntity':
             return None
         raise
+
+
+def is_terraform_managed(user: Optional[Dict[str, Any]]) -> bool:
+    """get-user の応答に、Terraform のモジュールが付けるタグがあるか。"""
+    key, value = TERRAFORM_TAG
+    return any(tag.get('Key') == key and tag.get('Value') == value for tag in (user or {}).get('Tags') or [])
+
+
+def print_terraform_managed(user_name: str, guidance: str) -> None:
+    key, value = TERRAFORM_TAG
+    print(
+        f'\n! {user_name} は Terraform（kms-mfa/terraform のモジュール）で管理されています（タグ {key} = {value}）。'
+        f'ここで変えると次の terraform apply で戻されるため、何も変えずに止めました。\n  {guidance}'
+    )
+
+
+def outdated_policy_guidance(policy_name: str) -> str:
+    """Terraform が書いた文面がこの版と違うとき（モジュールの ref とこのファイルの版がずれている）の案内。"""
+    return (
+        f'{policy_name} の文面が、この nsuite_kms_mfa.py（{VERSION}）と違います。Terraform のモジュールの source を'
+        f' ?ref=kms-mfa-v{VERSION} にそろえて apply してから、実行し直してください。'
+    )
 
 
 def get_inline_policy(aws: AwsCli, user_name: str, policy_name: str) -> Optional[Dict[str, Any]]:
@@ -789,18 +814,24 @@ def _key_arns_of(policy: Dict[str, Any]) -> List[str]:
     return []
 
 
-def plan_kms_policy(plan: Plan, aws: AwsCli, user_name: str, exists: bool, key_arns: Sequence[str]) -> None:
-    """既にある鍵の許可は消さずに足す（鍵を外すのは手で行う）。鍵は並べ替えて、指定の順に関係なく同じ内容にする。"""
+def plan_kms_policy(
+    plan: Plan, aws: AwsCli, user_name: str, exists: bool, key_arns: Sequence[str]
+) -> Optional[List[str]]:
+    """既にある鍵の許可は消さずに足す（鍵を外すのは手で行う）。鍵は並べ替えて、指定の順に関係なく同じ内容にする。
+
+    変えないなら None、変えるなら足す鍵（文面だけを直すときは空）を返す。
+    """
     current = get_inline_policy(aws, user_name, KMS_POLICY_NAME) if exists else None
     current_keys = _key_arns_of(current) if current else []
     desired = build_kms_policy(sorted(set(current_keys) | set(key_arns)))
     label = f'{KMS_POLICY_NAME}（MFA 条件付きの KMS の許可）'
     if current == desired:
         plan.keep(label)
-        return
+        return None
     added = sorted(set(key_arns) - set(current_keys))
     verb = '付ける' if current is None else '更新する' + (f'（鍵を追加: {", ".join(added)}）' if added else '')
     plan.add(f'{label}を{verb}', put_policy(aws, user_name, KMS_POLICY_NAME, desired))
+    return added
 
 
 def plan_registration_policy(
@@ -952,7 +983,7 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
         plan.keep(f'IAM ユーザー {user_arn}')
     exists = user is not None
 
-    plan_kms_policy(plan, aws, args.user, exists, args.key_arn)
+    kms_added = plan_kms_policy(plan, aws, args.user, exists, args.key_arn)
     shown_deadline, notes = plan_registration_policy(plan, aws, args.user, exists, user_arn, deadline, now)
     created, key_notes = plan_access_key(plan, aws, args.user, exists)
     notes = notes + key_notes
@@ -962,6 +993,14 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
     plan.show()
     # 確認のプロンプトより前に出す（発行しても MFA が必須にならないことを、適用する前に知らせる）
     warned = report_paths_without_mfa(args.user, args.key_arn, paths, unverified)
+    if kms_added is not None and is_terraform_managed(user):
+        print_terraform_managed(
+            args.user,
+            f'鍵を足すときは、Terraform の signers の key_arns に書き足して apply し、同じ鍵で onboard を実行し直してください'
+            f'（{KMS_POLICY_NAME} が「変更なし」になり、アクセスキーと登録用ポリシーだけを発行します）。'
+            if kms_added else outdated_policy_guidance(KMS_POLICY_NAME),
+        )
+        return EXIT_ATTENTION
     result = EXIT_ATTENTION if warned else EXIT_OK
     if args.dry_run or not plan.steps:
         if not plan.steps:
@@ -1148,6 +1187,14 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
     plan = plan_require_mfa(aws, args.user, current, desired)
     print('\n実行内容:' + ('（--dry-run のため変更しません）' if args.dry_run else ''))
     plan.show()
+    if current != desired and is_terraform_managed(user):
+        print_terraform_managed(
+            args.user,
+            f'{REQUIRE_MFA_POLICY_NAME} は Terraform で付けます。signers の require_mfa = true にして apply し、'
+            'require-mfa を実行し直してください（登録用ポリシーを外し、判定を確かめます）。'
+            if current is None else outdated_policy_guidance(REQUIRE_MFA_POLICY_NAME),
+        )
+        return EXIT_ATTENTION
     if args.dry_run or not plan.steps:
         if not plan.steps:
             print('変えるものはありません')
