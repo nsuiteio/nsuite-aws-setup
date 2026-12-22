@@ -113,19 +113,19 @@ class Admin:
         return json.loads(completed.stdout)['VirtualMFADevice']['SerialNumber'], seed
 
 
-class RecordingCli(tool.AwsCli):
-    """onboard が作ったアクセスキーを受け取る（ツールの表示を読み取らずに済ませる）。"""
-
-    def __init__(self, profile: str) -> None:
-        super().__init__(profile=profile)
-        self.created_key: Optional[Dict[str, str]] = None
-
-    def call(self, service: str, operation: str, params: Optional[Dict[str, Any]] = None,
-             region: Optional[str] = None) -> Dict[str, Any]:
-        result = super().call(service, operation, params, region)
-        if (service, operation) == ('iam', 'create-access-key'):
-            self.created_key = result['AccessKey']
-        return result
+def read_secret_file(path: str) -> Optional[Creds]:
+    """onboard が --secret-file に書き出したアクセスキーを読む。読めなければ None。"""
+    labels = {'アクセスキー ID': 'AccessKeyId', 'シークレットアクセスキー': 'SecretAccessKey'}
+    creds: Dict[str, str] = {}
+    try:
+        with open(path, encoding='utf-8') as source:
+            for line in source:
+                label, _, value = line.rstrip('\n').partition(': ')
+                if label in labels:
+                    creds[labels[label]] = value
+    except OSError:
+        return None
+    return creds if len(creds) == len(labels) else None
 
 
 def run_tool(argv: List[str], aws: Optional[tool.AwsCli] = None) -> Tuple[int, str]:
@@ -345,13 +345,19 @@ class E2E:
     def scenario_onboard(self) -> None:
         print('\nA onboard で発行した署名者', flush=True)
         user = self.name('a')
-        recorder = RecordingCli(self.admin.profile)
-        code, out = run_tool(['onboard', '--user', user, '--key-arn', self.key_arn, '--path', IAM_PATH, '--yes'], recorder)
-        if code != tool.EXIT_OK or recorder.created_key is None:
-            self.report.add('A onboard', False, f'終了コード {code}、アクセスキーを受け取れず\n{out}')
+        with tempfile.TemporaryDirectory() as folder:
+            secret_file = os.path.join(folder, 'access-key.txt')
+            code, out = run_tool(['--profile', self.admin.profile, 'onboard', '--user', user, '--key-arn', self.key_arn,
+                                  '--path', IAM_PATH, '--secret-file', secret_file, '--yes'])
+            creds = read_secret_file(secret_file)
+            mode = os.stat(secret_file).st_mode & 0o777 if os.path.exists(secret_file) else None
+        if code != tool.EXIT_OK or creds is None:
+            self.report.add('A onboard', False, f'終了コード {code}、--secret-file からアクセスキーを読めず\n{out}')
             return
-        self.report.add('A onboard', True, 'ユーザー・NsuiteKmsSign・NsuiteMfaRegistration・アクセスキーを作成')
-        creds = recorder.created_key
+        hidden = creds['SecretAccessKey'] not in out and mode == 0o600
+        self.report.add('A onboard', hidden, 'ユーザー・NsuiteKmsSign・NsuiteMfaRegistration・アクセスキーを作成'
+                        + ('。シークレットは画面に出ずファイル（600）にだけ書き出す' if hidden
+                           else f'。シークレットが画面に出たか、ファイルのパーミッションが 600 でない（{mode and oct(mode)}）'))
 
         # IAM は書き込み直後の読み取りに古い状態を返すことがある。onboard が作ったものが見えてから先へ進む
         expected = {tool.KMS_POLICY_NAME, tool.REGISTRATION_POLICY_NAME}

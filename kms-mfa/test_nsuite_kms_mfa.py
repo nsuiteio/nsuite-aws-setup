@@ -8,11 +8,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from unittest import mock
 
 import nsuite_kms_mfa as tool
 
@@ -725,6 +727,13 @@ class CheckCommandTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
+def secret_file_args(test: unittest.TestCase) -> List[str]:
+    """アクセスキーを作る onboard に付ける --secret-file。テストが終わればディレクトリごと消える。"""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    return ['--secret-file', os.path.join(folder.name, 'access-key.txt')]
+
+
 def onboard_responses(overrides: Optional[Dict[Tuple[str, str], Response]] = None) -> Dict[Tuple[str, str], Response]:
     responses: Dict[Tuple[str, str], Response] = {
         ('sts', 'get-caller-identity'): {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:user/admin'},
@@ -761,7 +770,7 @@ class OnboardCommandTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             code = tool.main(
-                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *extra],
+                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *secret_file_args(self), *extra],
                 aws=aws,
                 now=lambda: NOW,
             )
@@ -799,8 +808,9 @@ class OnboardCommandTest(unittest.TestCase):
 
     def test_本人に渡す文面に期限とアクセスキーを出す(self) -> None:
         _, out = self.run_onboard(FakeAws(onboard_responses()), '--yes')
-        for expected in ['AKIAEXAMPLE0000000001', 'secret-example', '2026-10-27 16:00（日本時間）', 'QR コード', 'ARN を入力']:
+        for expected in ['AKIAEXAMPLE0000000001', '2026-10-27 16:00（日本時間）', 'QR コード', 'ARN を入力']:
             self.assertIn(expected, out)
+        self.assertNotIn('secret-example', out)
 
     def test_パス付きユーザーを作り登録用ポリシーにそのARNを書く(self) -> None:
         aws = FakeAws(onboard_responses())
@@ -829,7 +839,7 @@ class OnboardCommandTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
         self.assertIn('変更なし', out)
-        self.assertNotIn('secret', out)
+        self.assertNotIn('secret-example', out)
 
     def test_MFAデバイスがあるユーザーには登録用ポリシーを付けずARNの入力を案内する(self) -> None:
         aws = FakeAws(
@@ -867,7 +877,7 @@ class OnboardCommandTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             code = tool.main(
-                ['onboard', '--user', USER, '--key-arn', KEY_ARN],
+                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *secret_file_args(self)],
                 aws=aws,
                 now=lambda: NOW,
                 confirm=lambda _: False,
@@ -891,6 +901,185 @@ class OnboardCommandTest(unittest.TestCase):
         _, out = self.run_onboard(aws, '--yes')
         self.assertEqual(set(aws.operations()) & MUTATING, set())
         self.assertIn('allow-mfa-registration', out)
+
+
+class OnboardSecretFileTest(unittest.TestCase):
+    """シークレットアクセスキーは画面に出さず、--secret-file のファイルにだけ書く（AI や画面共有に載せない）。"""
+
+    EXISTING_WITH_KEY = {
+        ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
+        ('iam', 'list-access-keys'): {'AccessKeyMetadata': [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}]},
+    }
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.secret_path = os.path.join(self.folder, 'access-key.txt')
+
+    def run_onboard(self, aws: FakeAws, *extra: str, confirm: Callable[[str], bool] = lambda _: True) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = tool.main(['onboard', '--user', USER, '--key-arn', KEY_ARN, *extra], aws=aws, now=lambda: NOW, confirm=confirm)
+        return code, out.getvalue()
+
+    def test_シークレットはファイルにだけ書き画面にはIDと書き出し先を出す(self) -> None:
+        code, out = self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', self.secret_path)
+        self.assertEqual(code, 0)
+        self.assertNotIn('secret-example', out)
+        self.assertIn('AKIAEXAMPLE0000000001', out)
+        self.assertIn(self.secret_path, out)
+        content = Path(self.secret_path).read_text(encoding='utf-8')
+        self.assertIn('アクセスキー ID: AKIAEXAMPLE0000000001', content)
+        self.assertIn('シークレットアクセスキー: secret-example', content)
+
+    def test_ファイルは本人だけが読み書きできる(self) -> None:
+        self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', self.secret_path)
+        self.assertEqual(os.stat(self.secret_path).st_mode & 0o777, 0o600)
+
+    def test_umaskが厳しくても本人は読める(self) -> None:
+        previous = os.umask(0o777)
+        try:
+            self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', self.secret_path)
+        finally:
+            os.umask(previous)
+        self.assertEqual(os.stat(self.secret_path).st_mode & 0o777, 0o600)
+
+    def test_シェルを通さずに渡されたチルダもホームに展開する(self) -> None:
+        with mock.patch.dict(os.environ, {'HOME': self.folder}):
+            code, out = self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', '~/access-key.txt')
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(self.secret_path))
+        self.assertIn(self.secret_path, out)
+
+    def test_確認の後に置かれたファイルも上書きせず何も変えずに止める(self) -> None:
+        # 事前の確認と作成の間にファイルが置かれても（TOCTOU）、キーを作る前に止まる
+        def place_file(_: str) -> bool:
+            Path(self.secret_path).write_text('keep', encoding='utf-8')
+            return True
+
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_onboard(aws, '--secret-file', self.secret_path, confirm=place_file)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('何も変更していません', out)
+        self.assertEqual(Path(self.secret_path).read_text(encoding='utf-8'), 'keep')
+
+    def test_reserve_secret_fileは既存のファイルにもシンボリックリンクにも書かない(self) -> None:
+        existing = os.path.join(self.folder, 'existing')
+        Path(existing).write_text('keep', encoding='utf-8')
+        dangling = os.path.join(self.folder, 'dangling')
+        os.symlink(os.path.join(self.folder, 'target'), dangling)
+        linked = os.path.join(self.folder, 'linked')
+        os.symlink(existing, linked)
+        for path in (existing, dangling, linked):
+            with self.subTest(path=path):
+                with self.assertRaises(tool.UsageError):
+                    tool.reserve_secret_file(path)
+        self.assertFalse(os.path.lexists(os.path.join(self.folder, 'target')))
+        self.assertEqual(Path(existing).read_text(encoding='utf-8'), 'keep')
+
+    def test_キーを作った直後に中断されてもシークレットはファイルに残す(self) -> None:
+        # Plan.apply の「✓」の表示（BrokenPipeError や Ctrl-C）で落ちても、作ったキーのシークレットを失わない
+        original_print = print
+
+        def interrupted_print(*args: Any, **kwargs: Any) -> None:
+            if args and 'アクセスキーを作成' in str(args[0]) and '✓' in str(args[0]):
+                raise KeyboardInterrupt
+            original_print(*args, **kwargs)
+
+        with mock.patch('builtins.print', interrupted_print):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', self.secret_path)
+        self.assertIn('シークレットアクセスキー: secret-example', Path(self.secret_path).read_text(encoding='utf-8'))
+
+    def test_アクセスキーを作らないときにsecret_fileを付けたら使わなかったと知らせる(self) -> None:
+        aws = FakeAws(onboard_responses(dict(self.EXISTING_WITH_KEY)))
+        _, out = self.run_onboard(aws, '--yes', '--secret-file', self.secret_path)
+        self.assertIn('--secret-file は使いませんでした', out)
+
+    def test_アクセスキーを作るのにsecret_fileが無ければ何も変えずに止める(self) -> None:
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_onboard(aws, '--yes')
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('--secret-file', out)
+
+    def test_確認の前に止める(self) -> None:
+        asked: List[str] = []
+        code, _ = self.run_onboard(FakeAws(onboard_responses()), confirm=lambda m: asked.append(m) or True)
+        self.assertEqual(code, 2)
+        self.assertEqual(asked, [])
+
+    def test_dry_runでsecret_fileが無ければ注意する(self) -> None:
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_onboard(aws, '--dry-run')
+        self.assertEqual(code, 1)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('--secret-file', out)
+
+    def test_dry_runではファイルを作らない(self) -> None:
+        code, _ = self.run_onboard(FakeAws(onboard_responses()), '--dry-run', '--secret-file', self.secret_path)
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.lexists(self.secret_path))
+
+    def test_既にあるファイルは上書きせずに止める(self) -> None:
+        Path(self.secret_path).write_text('keep', encoding='utf-8')
+        for extra in (['--yes'], ['--dry-run']):
+            with self.subTest(extra=extra):
+                aws = FakeAws(onboard_responses())
+                code, out = self.run_onboard(aws, *extra, '--secret-file', self.secret_path)
+                self.assertEqual(code, 2 if '--yes' in extra else 1)
+                self.assertEqual(set(aws.operations()) & MUTATING, set())
+                self.assertIn('既にあります', out)
+                self.assertEqual(Path(self.secret_path).read_text(encoding='utf-8'), 'keep')
+
+    def test_シンボリックリンクも上書きしない(self) -> None:
+        target = os.path.join(self.folder, 'target')
+        os.symlink(target, self.secret_path)
+        aws = FakeAws(onboard_responses())
+        code, _ = self.run_onboard(aws, '--yes', '--secret-file', self.secret_path)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertFalse(os.path.exists(target))
+
+    def test_書き出し先のディレクトリが無ければ止める(self) -> None:
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_onboard(aws, '--yes', '--secret-file', os.path.join(self.folder, 'missing', 'key.txt'))
+        self.assertEqual(code, 2)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+        self.assertIn('ディレクトリ', out)
+
+    def test_確認で中止したらファイルを作らない(self) -> None:
+        code, _ = self.run_onboard(FakeAws(onboard_responses()), '--secret-file', self.secret_path, confirm=lambda _: False)
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.lexists(self.secret_path))
+
+    def test_アクセスキーを作れなかったら確保したファイルを消す(self) -> None:
+        aws = FakeAws(onboard_responses({('iam', 'create-access-key'): tool.AwsError('LimitExceeded', 'too many keys')}))
+        code, _ = self.run_onboard(aws, '--yes', '--secret-file', self.secret_path)
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.lexists(self.secret_path))
+
+    def test_キーを作った後に書けなければシークレットを出さず削除と再発行を案内する(self) -> None:
+        def broken_write(fd: int, data: bytes) -> int:
+            raise OSError(28, 'No space left on device')
+
+        with mock.patch.object(tool.os, 'write', broken_write):
+            code, out = self.run_onboard(FakeAws(onboard_responses()), '--yes', '--secret-file', self.secret_path)
+        self.assertEqual(code, 2)
+        self.assertNotIn('secret-example', out)
+        self.assertIn(f'delete-access-key --user-name {USER} --access-key-id AKIAEXAMPLE0000000001', out)
+        self.assertFalse(os.path.lexists(self.secret_path))
+
+    def test_アクセスキーを作らないならsecret_fileは要らずファイルも作らない(self) -> None:
+        for extra in ([], ['--secret-file', self.secret_path]):
+            with self.subTest(extra=extra):
+                aws = FakeAws(onboard_responses(dict(self.EXISTING_WITH_KEY)))
+                code, _ = self.run_onboard(aws, '--yes', *extra)
+                self.assertEqual(code, 0)
+                self.assertNotIn('iam create-access-key', aws.operations())
+                self.assertFalse(os.path.lexists(self.secret_path))
 
 
 class OnboardKeysAndAccessKeyTest(unittest.TestCase):
@@ -1012,7 +1201,7 @@ class OnboardPathsWithoutMfaTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             code = tool.main(
-                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *extra],
+                ['onboard', '--user', USER, '--key-arn', KEY_ARN, *secret_file_args(self), *extra],
                 aws=aws,
                 now=lambda: NOW,
                 confirm=confirm or (lambda _: True),
@@ -1037,7 +1226,8 @@ class OnboardPathsWithoutMfaTest(unittest.TestCase):
             return False
 
         with redirect_stdout(out):
-            code = tool.main(['onboard', '--user', USER, '--key-arn', KEY_ARN], aws=aws, now=lambda: NOW, confirm=confirm)
+            code = tool.main(['onboard', '--user', USER, '--key-arn', KEY_ARN, *secret_file_args(self)],
+                             aws=aws, now=lambda: NOW, confirm=confirm)
         self.assertEqual(code, 1)
         self.assertIn('require-mfa', shown[0])
         self.assertEqual(set(aws.operations()) & MUTATING, set())
@@ -1321,6 +1511,8 @@ class TerraformManagedTest(unittest.TestCase):
 
     def run_main(self, aws: FakeAws, argv: List[str]) -> Tuple[int, str]:
         out = io.StringIO()
+        if argv[0] == 'onboard':
+            argv = argv + secret_file_args(self)
         with redirect_stdout(out):
             code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True)
         return code, out.getvalue()

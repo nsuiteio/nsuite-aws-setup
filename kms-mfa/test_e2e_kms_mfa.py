@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
@@ -416,6 +418,22 @@ class HelperTest(unittest.TestCase):
         for bad in ('2026', 'abc', f'{RUN}-a', ''):
             with self.assertRaises(Exception):
                 e2e.run_id_arg(bad)
+
+
+    def test_read_secret_file_はツールが書き出した形を読める(self) -> None:
+        key = {'AccessKeyId': 'AKIAEXAMPLE0000000001', 'SecretAccessKey': 'abc/def+ghi: jk'}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'access-key.txt')
+            tool.write_secret_file(tool.reserve_secret_file(path), 'u', key)
+            self.assertEqual(e2e.read_secret_file(path), key)
+
+    def test_read_secret_file_は無いファイルや欠けた中身なら_None(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'access-key.txt')
+            self.assertIsNone(e2e.read_secret_file(path))
+            with open(path, 'w', encoding='utf-8') as target:
+                target.write('アクセスキー ID: AKIA\n')
+            self.assertIsNone(e2e.read_secret_file(path))
 
 
 if __name__ == '__main__':
