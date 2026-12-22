@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
 
    ```bash
-   TAG=kms-mfa-v1.0.0
+   TAG=kms-mfa-v2.0.0
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
@@ -31,8 +31,8 @@ KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で�
 
 | # | 担当 | やること |
 |---|---|---|
-| 1 | 管理者 | `onboard --dry-run` で作るものを確かめ、`onboard` を実行する |
-| 2 | 管理者 → 署名者 | 表示されたアクセスキーを、メールやチャット以外の経路で渡す |
+| 1 | 管理者 | `onboard --dry-run` で作るものを確かめ、`onboard` を実行する（シークレットは `--secret-file` のファイルに書き出される） |
+| 2 | 管理者 → 署名者 | 書き出したアクセスキーを、メールやチャット以外の経路で渡し、ファイルを消す |
 | 3 | 署名者 | MFA の登録期限までに、N Suite のウォレットにアクセスキーを入れ、QR コードで MFA を登録する（間に合わなければ管理者が `allow-mfa-registration` で登録を許可し直す） |
 | 4 | 管理者 | `check` で確かめる。登録用ポリシーが期限内なら注意が出るので、表示されたコマンドで外す |
 
@@ -114,9 +114,11 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ```bash
 # 先に作るものを確かめる
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --registration-hours 1
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
+# 本人に渡したら消す（CloudShell のホームは、消すまで残り続ける）
+rm ~/nsuite-<ユーザー名>-access-key.txt
 ```
 
 次の4つを、無いものだけ作る。
@@ -126,9 +128,19 @@ python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の
 | IAM ユーザー | `--path /部署/` でパス付きにできる |
 | インラインポリシー `NsuiteKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
 | インラインポリシー `NsuiteMfaRegistration` | MFA 登録用。期限は今から `--registration-hours` 時間後（UTC に換算して書く）。パス付きのユーザーにも一致するように、ユーザーの ARN をそのまま書く。MFA デバイスが既にあるユーザーには付けない |
-| アクセスキー | ユーザーにアクセスキーが1本も無いときだけ作る。シークレットは最後に1回だけ表示する。既にあるアクセスキーのシークレットは AWS から取り出せないので、本人に渡したものが分からなければ `aws iam delete-access-key` で削除してから実行し直す |
+| アクセスキー | ユーザーにアクセスキーが1本も無いときだけ作る。シークレットは画面に出さず、`--secret-file` のファイルにだけ書き出す（下の「シークレットの書き出し」）。既にあるアクセスキーのシークレットは AWS から取り出せないので、本人に渡したものが分からなければ `aws iam delete-access-key` で削除してから実行し直す |
 
-最後に、署名者に渡す内容（アクセスキー、MFA の登録期限、N Suite のウォレットでの登録手順、別の PC で使う手順）を表示する。**アクセスキーはメールやチャットに貼らず、別の経路で渡す。**
+最後に、署名者に渡す内容（アクセスキー ID とシークレットの書き出し先、MFA の登録期限、N Suite のウォレットでの登録手順、別の PC で使う手順）を表示する。**アクセスキーはメールやチャットに貼らず、別の経路で渡す。**
+
+#### シークレットの書き出し
+
+新しいアクセスキーを作るときは、`--secret-file <書き出し先>` が必須（無ければ何も変えずに止まり、`--dry-run` では `!` で知らせて終了コード 1）。画面に出さないのは、端末の出力が画面共有・ログ・AI のエージェント（Claude Code など）の会話の履歴に残るため。
+
+- ファイルは新しく作る（パーミッション 600）。既にあるファイルやシンボリックリンクは上書きせずに止まる
+- ファイルは、アクセスキーを作る前に空のまま確保する。キーを作れなかったら消す。キーを作った後で書けなかったときは、シークレットを出さずに止め、キーを削除して実行し直すコマンドを表示する
+- アクセスキーを作らないとき（既にある）は、`--secret-file` は要らず、ファイルも作らない（付けていれば「使いませんでした」と出す）
+- ファイルを `cat` などで画面に出さない。CloudShell なら「アクション」→「ファイルのダウンロード」で取り出し、パスワード管理ツールに取り込んでから消す
+- AI のエージェントに `onboard` を実行させても、シークレットは会話に入らない。ただしエージェントはシェルでファイルを読めるので、書き出したファイルを読ませない手立て（サンドボックスで読める範囲を絞るなど）が無ければ、本実行（`--dry-run` を外したもの）は管理者が自分の端末で流す。Claude Code の `permissions.deny` の `Read(...)` は Read ツールしか止めず、`cat` などは止めない
 
 `onboard` は許可を足すだけなので、**既に MFA なしで署名できる署名者に流しても、署名に MFA は必須にならない**。確認のプロンプトの前に、MFA なしの経路（IAM のポリシー・キーポリシー・グラント）を調べ、残っていれば `!` で示して `require-mfa` のコマンドを表示し、終了コード 1 で終わる（発行は止めない。`--dry-run` でも出る）。調べる権限（`iam:SimulatePrincipalPolicy`・`kms:GetKeyPolicy`・`kms:ListGrants`）が無いときも、発行は続けて「確かめきれませんでした」と出し、終了コード 1 にする。
 

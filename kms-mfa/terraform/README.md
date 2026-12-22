@@ -21,7 +21,7 @@
 
 ```hcl
 module "nsuite_signers" {
-  source = "git::https://github.com/nsuiteio/nsuite-aws-setup.git//kms-mfa/terraform?ref=kms-mfa-v1.1.0"
+  source = "git::https://github.com/nsuiteio/nsuite-aws-setup.git//kms-mfa/terraform?ref=kms-mfa-v2.0.0"
 
   signers = {
     "tanaka-signer" = {
@@ -44,7 +44,7 @@ module "nsuite_signers" {
 | 出力 | 内容 |
 |---|---|
 | `user_arns` | 署名者の IAM ユーザーの ARN |
-| `onboard_commands` | `apply` の後に流す `onboard` のコマンド |
+| `onboard_commands` | `apply` の後に流す `onboard` のコマンド（`--dry-run` 付き。シークレットの書き出し先は `~/nsuite-<ユーザー名>-access-key.txt`） |
 
 - `ref` は使う版のタグ（`kms-mfa-v<版>`）。[Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) の `nsuite_kms_mfa.py` と同じ版を使う
 - 必要な版: Terraform 1.3 以上、AWS プロバイダー（`hashicorp/aws`）5.44 以上
@@ -54,7 +54,7 @@ module "nsuite_signers" {
 
 | やること | 手順 |
 |---|---|
-| 署名者を増やす | `signers` に足して `apply` → `onboard_commands` のコマンドで `onboard` を実行する（ユーザーと `NsuiteKmsSign` は「変更なし」になり、登録用ポリシーとアクセスキーだけが作られる） |
+| 署名者を増やす | `signers` に足して `apply` → `onboard_commands` のコマンドで `onboard` を実行する（ユーザーと `NsuiteKmsSign` は「変更なし」になり、登録用ポリシーとアクセスキーだけが作られる。シークレットは `--secret-file` のファイルに書き出されるので、本人に渡したら消す） |
 | 鍵を足す・外す | `key_arns` を書き換えて `apply` |
 | MFA 必須に切り替える | [「使う流れ」の B](../README.md#b-既に使っている署名者を-mfa-必須に切り替える) の手順4まで済ませる → `require-mfa --dry-run` で判定を確かめる → `require_mfa = true` にして `apply` → `require-mfa` を実行し直す（登録用ポリシーを外し、判定を確かめる） → `check` |
 | 署名者を外す | `signers` から消して `apply` |

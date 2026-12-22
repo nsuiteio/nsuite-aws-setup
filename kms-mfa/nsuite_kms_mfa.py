@@ -5,7 +5,7 @@ AWS CloudShell にこのファイルをアップロードして、そのまま�
 使い方は同じフォルダの README.md を参照。
 
   python3 nsuite_kms_mfa.py check --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN>
-  python3 nsuite_kms_mfa.py onboard --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
+  python3 nsuite_kms_mfa.py onboard --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file <書き出し先> --dry-run
   python3 nsuite_kms_mfa.py allow-mfa-registration --user <IAM ユーザー名> --hours 1
   python3 nsuite_kms_mfa.py require-mfa --user <IAM ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '1.1.0'
+VERSION = '2.0.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -871,12 +872,73 @@ def access_key_notes(user_name: str, keys: Sequence[Dict[str, Any]]) -> List[str
     return notes
 
 
-def print_handoff(user_name: str, deadline: Optional[str], access_key: Optional[Dict[str, str]], notes: List[str]) -> None:
+def secret_file_problem(path: Optional[str]) -> Optional[str]:
+    """--secret-file に書けない理由。書けるなら None（実際の確保は reserve_secret_file で、適用の直前に行う）。"""
+    if path is None:
+        return ('新しいアクセスキーを作るには --secret-file <書き出し先> を付けてください。シークレットは画面に出さず、'
+                'このファイルにだけ書き出します（本人だけが読めるパーミッション 600）')
+    if os.path.lexists(path):
+        return f'{path} は既にあります。上書きしないので、別のパスを指定するか、中身を確かめて消してから実行し直してください'
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        return f'書き出し先のディレクトリ {folder} がありません'
+    return None
+
+
+def reserve_secret_file(path: str) -> int:
+    """アクセスキーを作る前に、空のファイルを本人だけが読める形で確保する（作った後で書けずにシークレットを失わないため）。"""
+    try:
+        # O_EXCL は既存のファイルにもシンボリックリンクにも失敗する（他人が置いたリンク先へ書かない）
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as error:
+        raise UsageError(f'{path} を作れませんでした（{error.strerror}）。何も変更していません') from error
+    # 作成時の 0o600 は umask で削られる（umask 077 より厳しいと本人も読めない）ので、作った後に付け直す
+    os.fchmod(fd, 0o600)
+    return fd
+
+
+def discard_secret_file(fd: int, path: str) -> None:
+    os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_secret_file(fd: int, user_name: str, access_key: Dict[str, str]) -> None:
+    text = (
+        f'# N Suite の署名者 {user_name} のアクセスキー。本人に渡したら、このファイルを消してください\n'
+        f'アクセスキー ID: {access_key["AccessKeyId"]}\n'
+        f'シークレットアクセスキー: {access_key["SecretAccessKey"]}\n'
+    )
+    try:
+        data = text.encode('utf-8')
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+
+
+def print_secret_write_failed(user_name: str, access_key_id: str, error: OSError) -> None:
+    print(
+        f'\nエラー: アクセスキー {access_key_id} は作りましたが、シークレットを書き出せませんでした（{error.strerror}）。'
+        'シークレットは AWS から取り出し直せないので、このキーを削除してから onboard を実行し直してください:\n'
+        f'    aws iam delete-access-key --user-name {user_name} --access-key-id {access_key_id}',
+        file=sys.stderr,
+    )
+
+
+def print_handoff(
+    user_name: str, deadline: Optional[str], access_key: Optional[Dict[str, str]], notes: List[str],
+    secret_path: Optional[str] = None,
+) -> None:
     print('\n========== 署名者に渡す内容 ==========')
     if access_key:
-        print('アクセスキー（この画面でしか表示されません。メールやチャットに貼らず、パスワード管理ツールなど別の経路で渡してください）')
-        print(f'  アクセスキー ID:         {access_key["AccessKeyId"]}')
-        print(f'  シークレットアクセスキー: {access_key["SecretAccessKey"]}')
+        print(f'アクセスキー ID: {access_key["AccessKeyId"]}')
+        print(
+            f'シークレットアクセスキー: {os.path.abspath(secret_path or "")} に書き出しました（本人だけが読めるパーミッション 600）。'
+            'メールやチャットに貼らず、パスワード管理ツールなど別の経路で渡し、渡したらファイルを消してください'
+        )
     print(f'\nIAM ユーザー: {user_name}')
     if deadline:
         print(f'MFA の登録期限: {format_jst(deadline)}（この時刻までに N Suite のウォレットで登録してください）')
@@ -945,19 +1007,21 @@ def report_paths_without_mfa(user_name: str, key_arns: Sequence[str], paths: Lis
     return bool(paths or unverified)
 
 
-def plan_access_key(plan: Plan, aws: AwsCli, user_name: str, exists: bool) -> Tuple[Dict[str, Dict[str, str]], List[str]]:
-    """アクセスキーが1本も無いときだけ作る。(作ったキーを入れる箱, 案内) を返す。"""
+def plan_access_key(
+    plan: Plan, aws: AwsCli, user_name: str, exists: bool,
+) -> Tuple[bool, Dict[str, Dict[str, str]], List[str]]:
+    """アクセスキーが1本も無いときだけ作る。(作るか, 作ったキーを入れる箱, 案内) を返す。"""
     created: Dict[str, Dict[str, str]] = {}
     keys = aws.call('iam', 'list-access-keys', {'UserName': user_name})['AccessKeyMetadata'] if exists else []
     if keys:
         plan.keep('アクセスキー ' + ', '.join(f'{k["AccessKeyId"]}（{k["Status"]}）' for k in keys) + '。新しくは作りません')
-        return created, access_key_notes(user_name, keys)
+        return False, created, access_key_notes(user_name, keys)
 
     def create_key() -> None:
         created['key'] = aws.call('iam', 'create-access-key', {'UserName': user_name})['AccessKey']
 
-    plan.add('アクセスキーを作成（最後に1回だけ表示）', create_key)
-    return created, []
+    plan.add('アクセスキーを作成（シークレットは --secret-file にだけ書き出す）', create_key)
+    return True, created, []
 
 
 def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
@@ -985,7 +1049,7 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
 
     kms_added = plan_kms_policy(plan, aws, args.user, exists, args.key_arn)
     shown_deadline, notes = plan_registration_policy(plan, aws, args.user, exists, user_arn, deadline, now)
-    created, key_notes = plan_access_key(plan, aws, args.user, exists)
+    creates_key, created, key_notes = plan_access_key(plan, aws, args.user, exists)
     notes = notes + key_notes
     paths, unverified = find_paths_without_mfa(aws, user_arn, args.key_arn, now, exists)
 
@@ -1002,19 +1066,45 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
         )
         return EXIT_ATTENTION
     result = EXIT_ATTENTION if warned else EXIT_OK
+    secret_problem = secret_file_problem(args.secret_file) if creates_key else None
+    if args.secret_file and not creates_key:
+        notes = notes + [f'既にアクセスキーがあるため、--secret-file は使いませんでした（{args.secret_file} は作っていません）']
     if args.dry_run or not plan.steps:
         if not plan.steps:
             print('作るもの・変えるものはありません')
-        for note in notes:
+        for note in notes + ([secret_problem] if secret_problem else []):
             print(f'! {note}')
-        return result
+        return EXIT_ATTENTION if secret_problem else result
+    if secret_problem:
+        raise UsageError(secret_problem + '。何も変更していません')
     if not args.yes and not confirm(f'AWS アカウント {identity["Account"]} に上記を適用します。続けますか'):
         print('中止しました')
         return EXIT_ATTENTION
-    plan.apply()
+    secret_fd = reserve_secret_file(args.secret_file) if creates_key else None
+    try:
+        plan.apply()
+    except BaseException:
+        if secret_fd is not None:
+            if 'key' in created:
+                # キーを作った後の表示（BrokenPipeError や Ctrl-C）で落ちた。シークレットは AWS から取り出し直せないので書いて残す
+                write_secret_file(secret_fd, args.user, created['key'])
+            else:
+                discard_secret_file(secret_fd, args.secret_file)
+        raise
+    key = created.get('key')
+    if secret_fd is not None and key is not None:
+        try:
+            write_secret_file(secret_fd, args.user, key)
+        except OSError as error:
+            try:
+                os.unlink(args.secret_file)
+            except OSError:
+                pass
+            print_secret_write_failed(args.user, key['AccessKeyId'], error)
+            return EXIT_ERROR
     if warned:
         notes = notes + ['MFA なしの経路が残っています（上の「!」）。この発行だけでは署名に MFA は必須になりません']
-    print_handoff(args.user, shown_deadline, created.get('key'), notes)
+    print_handoff(args.user, shown_deadline, key, notes, args.secret_file)
     return result
 
 
@@ -1231,6 +1321,11 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
     onboard.add_argument('--path', help='新しく作るユーザーのパス（例: /sales/）')
     onboard.add_argument('--registration-hours', type=float, default=1, help='MFA 登録の期限（時間、既定 1）')
+    onboard.add_argument(
+        '--secret-file',
+        type=os.path.expanduser,  # シェルを通さずに渡された ~ も展開する
+        help='新しいアクセスキーのシークレットを書き出すファイル（新しく作る。画面には出さない。アクセスキーを作るときは必須）',
+    )
     onboard.add_argument('--dry-run', action='store_true', help='作るもの・変えるものを表示するだけ')
     onboard.add_argument('--yes', action='store_true', help='確認を省略する')
 

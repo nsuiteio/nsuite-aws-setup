@@ -47,7 +47,7 @@ run "署名者ごとにユーザーとKMSの許可を作る" {
   }
 
   assert {
-    condition     = output.onboard_commands["tanaka-signer"] == "python3 nsuite_kms_mfa.py onboard --user tanaka-signer --key-arn arn:aws:kms:ap-northeast-1:123456789012:key/aaaaaaaa-0000-0000-0000-000000000000 --dry-run"
+    condition     = output.onboard_commands["tanaka-signer"] == "python3 nsuite_kms_mfa.py onboard --user tanaka-signer --key-arn arn:aws:kms:ap-northeast-1:123456789012:key/aaaaaaaa-0000-0000-0000-000000000000 --secret-file ~/nsuite-tanaka-signer-access-key.txt --dry-run"
     error_message = "onboard のコマンドが想定と違う"
   }
 }
