@@ -426,7 +426,7 @@ class CreateTest(unittest.TestCase):
             aws.params_of('kms', 'create-alias'), {'AliasName': f'alias/{ADDRESS_1}', 'TargetKeyId': KEY_ID}
         )
         self.assertEqual(set(aws.regions()), {REGION})
-        for text in [ADDRESS_1, KEY_ID, KEY_ARN, 'nsuite_kms_mfa.py onboard']:
+        for text in [ADDRESS_1, KEY_ID, KEY_ARN, 'nsuite_kms_signer.py onboard']:
             self.assertIn(text, result.stdout)
 
     def test_タグを付けて作る(self) -> None:
@@ -874,7 +874,7 @@ class HelpTest(unittest.TestCase):
         out = self.help_of()
         for expected in [
             '0 = 問題なし', '1 = 注意あり', '2 = 引数の誤り',
-            'create', 'nsuite_kms_mfa.py onboard',
+            'create', 'nsuite_kms_signer.py onboard',
             '--profile <プロファイル名> --account-id <12桁>',
         ]:
             self.assertIn(expected, out)

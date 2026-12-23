@@ -1,4 +1,4 @@
-"""e2e_kms_mfa.py の後片付けと補助関数を、AWS に接続せずに確かめる。
+"""e2e_kms_signer.py の後片付けと補助関数を、AWS に接続せずに確かめる。
 
 後片付けは検証用アカウントの資源を消すため、「渡された既存の鍵や、他の実行の資源を消さない」ことと
 「途中で失敗しても残りを片付ける」ことを、アカウントの状態を真似る FakeAccount で確かめる。
@@ -14,8 +14,8 @@ import unittest
 from contextlib import redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
 
-import e2e_kms_mfa as e2e
-import nsuite_kms_mfa as tool
+import e2e_kms_signer as e2e
+import nsuite_kms_signer as tool
 
 ACCOUNT = '123456789012'
 REGION = 'ap-northeast-1'

@@ -1,6 +1,6 @@
-"""nsuite_kms_mfa.py のテスト。AWS には接続せず、aws CLI の呼び出しを FakeAws に差し替える。
+"""nsuite_kms_signer.py のテスト。AWS には接続せず、aws CLI の呼び出しを FakeAws に差し替える。
 
-実行: python3 -m unittest discover -s kms-mfa
+実行: python3 -m unittest discover -s kms-signer
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest import mock
 
-import nsuite_kms_mfa as tool
+import nsuite_kms_signer as tool
 
 ACCOUNT = '123456789012'
 USER = 'signer-a'
@@ -1506,8 +1506,8 @@ class RequireMfaTest(unittest.TestCase):
         self.assertEqual(set(aws.operations()) & MUTATING, set())
 
 
-def tagged_user(value: str = 'nsuite-kms-mfa-terraform') -> Dict[str, Any]:
-    """Terraform のモジュールで作った署名者（kms-mfa/terraform/main.tf のタグ）。"""
+def tagged_user(value: str = 'nsuite-kms-signer-terraform') -> Dict[str, Any]:
+    """Terraform のモジュールで作った署名者（kms-signer/terraform/main.tf のタグ）。"""
     return {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/', 'Tags': [{'Key': 'ManagedBy', 'Value': value}]}}
 
 
@@ -1569,7 +1569,7 @@ class TerraformManagedTest(unittest.TestCase):
                 self.assertIn('require_mfa = true', out)
 
     def test_onboardで鍵は同じだが文面が古ければ版をそろえるよう案内する(self) -> None:
-        # モジュールの ref と nsuite_kms_mfa.py の版がずれていると起きる。key_arns を書き足しても抜けられない
+        # モジュールの ref と nsuite_kms_signer.py の版がずれていると起きる。key_arns を書き足しても抜けられない
         old = tool.build_kms_policy([KEY_ARN])
         old['Statement'][1]['Action'] = ['kms:GetPublicKey', 'kms:Sign']
         aws = FakeAws(onboard_responses({
@@ -1579,7 +1579,7 @@ class TerraformManagedTest(unittest.TestCase):
         code, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
         self.assertEqual(code, 1)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
-        self.assertIn(f'ref=kms-mfa-v{tool.VERSION}', out)
+        self.assertIn(f'ref=kms-signer-v{tool.VERSION}', out)
         self.assertNotIn('key_arns に書き足して', out)
 
     def test_require_mfaで拒否は付いているが文面が古ければ版をそろえるよう案内する(self) -> None:
@@ -1592,7 +1592,7 @@ class TerraformManagedTest(unittest.TestCase):
         code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-arn', KEY_ARN, '--yes'])
         self.assertEqual(code, 1)
         self.assertEqual(set(aws.operations()) & MUTATING, set())
-        self.assertIn(f'ref=kms-mfa-v{tool.VERSION}', out)
+        self.assertIn(f'ref=kms-signer-v{tool.VERSION}', out)
         self.assertNotIn('require_mfa = true にして', out)
 
     def test_require_mfaでTerraformが拒否を付け済みなら登録用ポリシーだけ外す(self) -> None:
@@ -1684,7 +1684,7 @@ class VersionTest(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             tool.main(['--version'])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(out.getvalue().strip(), f'nsuite_kms_mfa.py {tool.VERSION}')
+        self.assertEqual(out.getvalue().strip(), f'nsuite_kms_signer.py {tool.VERSION}')
 
     def test_版はセマンティックバージョニングの形(self) -> None:
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
@@ -1984,7 +1984,7 @@ class PickKeyTest(unittest.TestCase):
         aws = FakeAws({**onboard_responses(), **picker_lookup()})
         _, out = self.run_main(aws, ['onboard', '--user', USER, *secret, '--dry-run'], ['1'])
         self.assertIn(
-            f'python3 nsuite_kms_mfa.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}', out,
+            f'python3 nsuite_kms_signer.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}', out,
         )
 
     def test_同じ鍵に別名が2つあっても候補は1つ(self) -> None:
@@ -2015,7 +2015,7 @@ class NextCommandTest(unittest.TestCase):
         _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret, '--dry-run'])
         self.assertEqual(
             self.next_command(out),
-            f'python3 nsuite_kms_mfa.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}',
+            f'python3 nsuite_kms_signer.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}',
         )
 
     def test_profileとpathと期限も引き継ぐ(self) -> None:
@@ -2027,7 +2027,7 @@ class NextCommandTest(unittest.TestCase):
         ])
         self.assertEqual(
             self.next_command(out),
-            f'python3 nsuite_kms_mfa.py --profile admin onboard --user {USER} --key-arn {KEY_ARN} --path /sales/ '
+            f'python3 nsuite_kms_signer.py --profile admin onboard --user {USER} --key-arn {KEY_ARN} --path /sales/ '
             f'--registration-hours 168 --secret-file {secret[1]}',
         )
 
@@ -2049,7 +2049,7 @@ class NextCommandTest(unittest.TestCase):
     def test_onboardの本実行の後に登録後のcheckのコマンドを出す(self) -> None:
         aws = FakeAws({**onboard_responses(), **key_lookup()})
         _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret_file_args(self), '--yes'])
-        self.assertEqual(self.next_command(out), f'python3 nsuite_kms_mfa.py check --user {USER} --key-arn {KEY_ARN}')
+        self.assertEqual(self.next_command(out), f'python3 nsuite_kms_signer.py check --user {USER} --key-arn {KEY_ARN}')
         self.assertIn('MFA を登録したら', out)
 
     def test_変えるものが無ければ本実行のコマンドは出さない(self) -> None:
@@ -2079,7 +2079,7 @@ class NextCommandTest(unittest.TestCase):
         _, out = self.run_main(aws, ['--profile', 'admin', 'require-mfa', '--user', USER, '--key-address', ADDRESS, '--dry-run'])
         self.assertEqual(
             self.next_command(out),
-            f'python3 nsuite_kms_mfa.py --profile admin require-mfa --user {USER} --key-arn {KEY_ARN}',
+            f'python3 nsuite_kms_signer.py --profile admin require-mfa --user {USER} --key-arn {KEY_ARN}',
         )
 
     def test_allow_mfa_registrationのdry_runの後に本実行のコマンドを出す(self) -> None:
@@ -2090,13 +2090,13 @@ class NextCommandTest(unittest.TestCase):
         })
         _, out = self.run_main(aws, ['allow-mfa-registration', '--user', USER, '--hours', '168', '--dry-run'])
         self.assertEqual(
-            self.next_command(out), f'python3 nsuite_kms_mfa.py allow-mfa-registration --user {USER} --hours 168',
+            self.next_command(out), f'python3 nsuite_kms_signer.py allow-mfa-registration --user {USER} --hours 168',
         )
 
     def test_既に表示している案内のコマンドにもprofileを付ける(self) -> None:
         aws = FakeAws(require_responses({('iam', 'list-mfa-devices'): {'MFADevices': []}}))
         _, out = self.run_main(aws, ['--profile', 'admin', 'require-mfa', '--user', USER, '--key-arn', KEY_ARN, '--dry-run'])
-        self.assertIn(f'python3 nsuite_kms_mfa.py --profile admin allow-mfa-registration --user {USER} --hours 1', out)
+        self.assertIn(f'python3 nsuite_kms_signer.py --profile admin allow-mfa-registration --user {USER} --hours 1', out)
 
 
 class LocalConnectionTest(unittest.TestCase):
@@ -2171,7 +2171,7 @@ class LocalConnectionTest(unittest.TestCase):
         command = out[out.index(self.MARK):].splitlines()[1].strip()
         self.assertEqual(
             command,
-            f'python3 nsuite_kms_mfa.py --profile admin --region us-west-2 --account-id {ACCOUNT} '
+            f'python3 nsuite_kms_signer.py --profile admin --region us-west-2 --account-id {ACCOUNT} '
             f'onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}',
         )
 
@@ -2211,7 +2211,7 @@ class HelpTest(unittest.TestCase):
         for command in ['check', 'onboard', 'allow-mfa-registration', 'require-mfa']:
             with self.subTest(command=command):
                 out = self.help_of(command)
-                self.assertIn(f'python3 nsuite_kms_mfa.py {command} ', out)
+                self.assertIn(f'python3 nsuite_kms_signer.py {command} ', out)
                 self.assertIn('終了コード', out)
 
     def test_checkは読み取り専用と書く(self) -> None:
@@ -2236,7 +2236,7 @@ class HelpTest(unittest.TestCase):
     def test_ヘルプの改行を崩さない(self) -> None:
         # 例のコマンドが折り返されると、そのまま貼って実行できない
         out = self.help_of('onboard')
-        self.assertIn('python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…>', out)
+        self.assertIn('python3 nsuite_kms_signer.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…>', out)
 
 
 class AwsCliMissingTest(unittest.TestCase):

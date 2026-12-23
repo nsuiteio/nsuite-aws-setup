@@ -1,13 +1,13 @@
-"""nsuite_kms_mfa.py を検証用の AWS アカウントで一通り動かし、check の判定を実際の署名の結果と照合する。
+"""nsuite_kms_signer.py を検証用の AWS アカウントで一通り動かし、check の判定を実際の署名の結果と照合する。
 
 手元で1回流す想定（CI では流さない）。検証用アカウントの管理者権限の profile で実行する:
 
-  python3 kms-mfa/e2e_kms_mfa.py --profile <profile> --account-id <12桁> --region ap-northeast-1
+  python3 kms-signer/e2e_kms_signer.py --profile <profile> --account-id <12桁> --region ap-northeast-1
 
 - 鍵は --key-arn で既存の鍵（secp256k1 の署名用）を渡せる。渡した鍵は消さず、キーポリシーに足した文を外し
   （テスト中に他で変わっていなければ元の文字列のまま戻す）、足したグラントと別名も外す。
   渡さなければ実行ごとに鍵を1本作り、最後に削除を予約する（7日後に削除）
-- IAM ユーザーはすべてパス /kmsmfa-e2e/ に作り、最後に消す。後片付けは1つ失敗しても残りを続け、
+- IAM ユーザーはすべてパス /kmssigner-e2e/ に作り、最後に消す。後片付けは1つ失敗しても残りを続け、
   消せなかったものを最後に一覧で出す。途中で止まって残ったものは --cleanup（--run-id で実行を絞れる）で消す
 - 照合の要点: check が「MFA なしの経路は無い（終了コード 0）」と言ったのに、実際には MFA なしで署名できたら失敗
 
@@ -44,12 +44,12 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
-import nsuite_kms_mfa as tool
+import nsuite_kms_signer as tool
 
-PREFIX = 'kmsmfa-e2e'
+PREFIX = 'kmssigner-e2e'
 # このスクリプトが作った鍵に付けるタグ。値は作った実行の run_id。後片付けで削除を予約するのは、
 # このタグの値が別名の run_id と同じ鍵だけ（--key-arn で渡された鍵や、別の実行が作った鍵は消さない）
-CREATED_TAG = 'kmsmfa-e2e-created'
+CREATED_TAG = 'kmssigner-e2e-created'
 # キーポリシーに足す文の Sid。後ろに run_id を付け、実行ごとに外せるようにする
 DIRECT_USER_SID = 'E2EDirectUser'
 IAM_PATH = f'/{PREFIX}/'
@@ -62,7 +62,7 @@ STATES = ('長期キー', 'MFA なしのセッション', 'MFA あり')
 PROPAGATION_SECONDS = 120
 GRANT_PROPAGATION_SECONDS = 300
 NOT_READY_CODES = ('InvalidClientTokenId', 'UnrecognizedClientException', 'InvalidAccessKeyId', 'SignatureDoesNotMatch')
-DIGEST = base64.b64encode(hashlib.sha256(b'kmsmfa-e2e').digest()).decode()
+DIGEST = base64.b64encode(hashlib.sha256(b'kmssigner-e2e').digest()).decode()
 
 Creds = Dict[str, str]
 
@@ -307,7 +307,7 @@ class E2E:
         else:
             key = self.admin.call('kms', 'create-key', {
                 'KeySpec': tool.REQUIRED_KEY_SPEC, 'KeyUsage': tool.REQUIRED_KEY_USAGE,
-                'Description': f'{PREFIX} {self.run_id}（e2e_kms_mfa.py が作成。削除予約済みになる）',
+                'Description': f'{PREFIX} {self.run_id}（e2e_kms_signer.py が作成。削除予約済みになる）',
                 'Tags': [{'TagKey': CREATED_TAG, 'TagValue': self.run_id}],
             })
             self.key_arn = key['KeyMetadata']['Arn']
@@ -575,7 +575,7 @@ def retry(action: Callable[[], Any], code: str, timeout: int = 60) -> Any:
 
 
 def run_id_of(name: str) -> Optional[str]:
-    """このスクリプトが付けた名前（kmsmfa-e2e-<run_id> または kmsmfa-e2e-<run_id>-<記号>）から run_id を取る。"""
+    """このスクリプトが付けた名前（kmssigner-e2e-<run_id> または kmssigner-e2e-<run_id>-<記号>）から run_id を取る。"""
     if not name.startswith(f'{PREFIX}-'):
         return None
     found = name[len(PREFIX) + 1:].split('-', 1)[0]
@@ -779,7 +779,7 @@ def report_cleanup(failures: List[str]) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='nsuite_kms_mfa.py を検証用の AWS アカウントで一通り動かす')
+    parser = argparse.ArgumentParser(description='nsuite_kms_signer.py を検証用の AWS アカウントで一通り動かす')
     parser.add_argument('--profile', required=True, help='検証用アカウントの管理者権限の profile')
     parser.add_argument('--account-id', required=True, help='検証用アカウントの ID。profile の接続先と違えば中止する')
     parser.add_argument('--key-arn', help='テストに使う既存の鍵（secp256k1 の署名用）の ARN。省略すると鍵を作る')

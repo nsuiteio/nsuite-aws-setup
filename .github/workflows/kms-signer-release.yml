@@ -1,7 +1,7 @@
 name: リリース
 
 # Actions の「Run workflow」から、ブランチ（main）を選んで実行する。
-# 版は kms-mfa/nsuite_kms_mfa.py の VERSION から読み、タグ kms-mfa-v<VERSION> を付けて Release を作る
+# 版は kms-signer/nsuite_kms_signer.py の VERSION から読み、タグ kms-signer-v<VERSION> を付けて Release を作る
 on:
   workflow_dispatch:
 
@@ -10,7 +10,7 @@ permissions:
 
 # 同じ版を2回同時に出さない
 concurrency:
-  group: kms-mfa-release
+  group: kms-signer-release
   cancel-in-progress: false
 
 jobs:
@@ -39,16 +39,16 @@ jobs:
       # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）とモジュールの文面の検証を skip させない
       - name: Run tests
         env:
-          KMS_MFA_REQUIRE_AWS_CLI: '1'
-          KMS_MFA_REQUIRE_TERRAFORM: '1'
+          KMS_SIGNER_REQUIRE_AWS_CLI: '1'
+          KMS_SIGNER_REQUIRE_TERRAFORM: '1'
         run: |
           aws --version
           terraform version
-          python -m unittest discover -s kms-mfa -v
+          python -m unittest discover -s kms-signer -v
 
       # タグを付ける前に、モジュール自体のテストも通す（AWS には接続しない）
       - name: Test the Terraform module
-        working-directory: kms-mfa/terraform
+        working-directory: kms-signer/terraform
         run: |
           terraform fmt -check -recursive
           terraform init -backend=false -input=false
@@ -58,13 +58,13 @@ jobs:
       # 以降のステップで使う版とタグを、VERSION から決める
       - name: Read VERSION
         run: |
-          version="$(python kms-mfa/nsuite_kms_mfa.py --version | cut -d' ' -f2)"
+          version="$(python kms-signer/nsuite_kms_signer.py --version | cut -d' ' -f2)"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "VERSION を読み取れませんでした（${version}）" >&2
             exit 1
           fi
           echo "VERSION=${version}" >> "$GITHUB_ENV"
-          echo "TAG=kms-mfa-v${version}" >> "$GITHUB_ENV"
+          echo "TAG=kms-signer-v${version}" >> "$GITHUB_ENV"
           echo "出す版: ${version}"
 
       # 公開済みの版を別の中身で出し直さない
@@ -79,19 +79,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" kms-mfa/nsuite_kms_mfa.py \
+          gh release create "$TAG" kms-signer/nsuite_kms_signer.py \
             --target "$GITHUB_SHA" \
-            --title "KMS MFA ツール ${VERSION}" \
-            --notes "使い方は kms-mfa/README.md を参照してください。"
+            --title "KMS 署名者ツール ${VERSION}" \
+            --notes "使い方は kms-signer/README.md を参照してください。"
 
       # 添付されたファイルが、テストを通したファイルと同じかを確かめる
       - name: Verify the attached file
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$TAG" --pattern nsuite_kms_mfa.py --dir "$RUNNER_TEMP/release"
-          expected="$(sha256sum kms-mfa/nsuite_kms_mfa.py | cut -d' ' -f1)"
-          actual="$(sha256sum "$RUNNER_TEMP/release/nsuite_kms_mfa.py" | cut -d' ' -f1)"
+          gh release download "$TAG" --pattern nsuite_kms_signer.py --dir "$RUNNER_TEMP/release"
+          expected="$(sha256sum kms-signer/nsuite_kms_signer.py | cut -d' ' -f1)"
+          actual="$(sha256sum "$RUNNER_TEMP/release/nsuite_kms_signer.py" | cut -d' ' -f1)"
           echo "SHA-256: ${actual}"
           if [ "$actual" != "$expected" ]; then
             echo "Release の添付ファイルの SHA-256 が、main のファイルと一致しません（${expected}）" >&2
@@ -108,5 +108,5 @@ jobs:
             echo
             echo "- Release: ${url}"
             echo "- コミット: \`${GITHUB_SHA}\`"
-            echo "- \`nsuite_kms_mfa.py\` の SHA-256: \`$(sha256sum kms-mfa/nsuite_kms_mfa.py | cut -d' ' -f1)\`"
+            echo "- \`nsuite_kms_signer.py\` の SHA-256: \`$(sha256sum kms-signer/nsuite_kms_signer.py | cut -d' ' -f1)\`"
           } >> "$GITHUB_STEP_SUMMARY"

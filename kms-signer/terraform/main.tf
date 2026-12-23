@@ -1,11 +1,11 @@
 # N Suite の KMS 署名者（IAM ユーザー）と、その KMS の許可・MFA 必須の拒否を宣言する。
 # アクセスキーの発行と MFA 登録の許可はここでは扱わない（シークレットを state に入れないため）。
-# apply の後に nsuite_kms_mfa.py の onboard で行う。
+# apply の後に nsuite_kms_signer.py の onboard で行う。
 
 locals {
-  # nsuite_kms_mfa.py は、このタグが付いた署名者の NsuiteKmsSign・NsuiteRequireMfa を書き換えずに止める
-  # （書き換えると次の apply で戻されるため）。値を変えるときは nsuite_kms_mfa.py の TERRAFORM_TAG も変える
-  managed_by_tag = { ManagedBy = "nsuite-kms-mfa-terraform" }
+  # nsuite_kms_signer.py は、このタグが付いた署名者の NsuiteKmsSign・NsuiteRequireMfa を書き換えずに止める
+  # （書き換えると次の apply で戻されるため）。値を変えるときは nsuite_kms_signer.py の TERRAFORM_TAG も変える
+  managed_by_tag = { ManagedBy = "nsuite-kms-signer-terraform" }
 
   require_mfa_signers = { for name, s in var.signers : name => s if s.require_mfa }
 }
