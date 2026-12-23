@@ -4,24 +4,58 @@ N Suite の AWS KMS 署名（アクセスキー方式）で、署名に MFA を�
 
 N Suite のウォレットは、MFA を設定した鍵ではアクセスキーと認証アプリの6桁のコードで STS `GetSessionToken` を呼び、1時間有効な一時認証情報で KMS に署名する。KMS の許可に MFA の条件を付ければ、**アクセスキーが単体で流出しても署名できなくなる**。ただし条件が1つ抜けているだけで MFA は意味がなくなるため、このツールで設定と確認を行う。
 
-- `nsuite_kms_mfa.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない（AWS CloudShell にはどちらも入っている）
+- `nsuite_kms_mfa.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない
+- **AWS CloudShell でも、手元の PC でも動く**。手元では、AI のエージェント（Claude Code など）に流させることもできる（下の「AI のエージェントに流させる」）
 - 変更を伴うコマンドは `--dry-run` で、作るもの・変えるものを先に表示できる
 - 何度流しても同じ結果になる。既にあるものは作り直さず「変更なし」と表示する
 - 署名者を Terraform で管理したい場合は、[Terraform のモジュール](terraform/README.md)も使える（任意。IAM ユーザーと KMS の許可・MFA 必須の拒否を宣言し、アクセスキーの発行はこのツールで行う）
 
-## ダウンロード（AWS CloudShell）
+## 取得する
 
-1. AWS コンソールで、IAM を管理できる権限でサインインし、CloudShell を開く
-2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
+使う版（タグ `kms-mfa-v<版>`）を [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から選んで取得する。CloudShell でも手元の PC でも同じ。
 
-   ```bash
-   TAG=kms-mfa-v2.3.0
-   curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
-   ```
+```bash
+TAG=kms-mfa-v2.4.0
+rm -f nsuite_kms_mfa.py   # 前に置いた版が残っていれば消す
+curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
+python3 nsuite_kms_mfa.py --version
+```
 
-3. 版を確かめる: `python3 nsuite_kms_mfa.py --version`
+CloudShell からインターネットに出られない場合は、手元で取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置く。同じ名前のファイルがあるとアップロードは失敗するので、先に `rm ~/nsuite_kms_mfa.py` で消す。
 
-インターネットに出られない環境では、取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置いてもよい。CloudShell 以外で使う場合は、`--profile <プロファイル名>` を付ける（サブコマンドの前に書く）。
+## 使う場所
+
+### AWS CloudShell で使う
+
+1. AWS コンソールに、IAM を管理できる権限でサインインする
+2. 鍵をアドレス・別名で指定する、または一覧から選ぶ場合は、**画面右上のリージョンを鍵のあるリージョンにしてから** CloudShell を開く（CloudShell は開いたときのリージョンで鍵を探す）
+3. 上の「取得する」を行い、コマンドを流す
+
+### 手元の PC で使う
+
+AWS CLI v2 と Python 3.9 以上が要る。AWS IAM Identity Center（SSO）など、一時的な認証情報のプロファイルを使う。
+
+```bash
+aws sso login --profile <プロファイル名>
+python3 nsuite_kms_mfa.py --profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 check --user <ユーザー名> --key-address <鍵のアドレス 0x…>
+```
+
+| オプション | 内容 |
+|---|---|
+| `--profile` | aws CLI のプロファイル |
+| `--account-id` | 接続先のアカウント ID（12桁）。違えば何も変えずに止まる。手元ではプロファイルの取り違えが起きやすいので付ける |
+| `--region` | アドレス・別名で鍵を探すリージョン、一覧から選ぶときのリージョン。省略するとプロファイルの既定（環境変数 `AWS_REGION` があればそれ）。ARN で指定した鍵は、ARN のリージョンを使う |
+
+この3つは、サブコマンドの前にも後にも書ける。`--dry-run` の後に表示する「次はこれを貼って」のコマンドにも引き継ぐ。
+
+### AI のエージェントに流させる
+
+- **対話できないときは変えない**: 確認のプロンプトに答えられない（標準入力が端末でない）ときは、`--yes` が無ければ中止する。鍵を指定しないときも、一覧から選ばずに候補を出して止まる。エージェントは `--dry-run` の結果を人に見せ、人が確かめてから `--yes` を付けて流す
+- **`--account-id` を付けさせる**: 接続先のアカウントが違えば、何も変えずに止まる
+- **`onboard` の本実行は人が流す**: シークレットは画面に出さずファイルにだけ書くので会話には入らないが、エージェントはシェルでファイルを読める（下の「シークレットの書き出し」）。`check`・`allow-mfa-registration`・`require-mfa` と、`onboard --dry-run` はエージェントに流させてよい
+- 判定は人向けの表で出す。合否は終了コード（0 = 問題なし、1 = 注意あり）で判定できる
+
+`python3 nsuite_kms_mfa.py --help` にも同じ流れを書いてある。
 
 ## 使う流れ
 
@@ -35,7 +69,7 @@ KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](htt
 | `--key-alias` | 鍵の別名（`alias/` は省略できる） |
 | `--key-arn` | 鍵の ARN |
 
-アドレス・別名は、いまのリージョン（CloudShell なら開いているリージョン、それ以外は `--profile` の既定のリージョン）で探し、`鍵: <指定> → <ARN>` と表示してから ARN で使う。
+アドレス・別名は、いまのリージョン（`--region`。無ければ CloudShell なら開いているリージョン、それ以外は `--profile` の既定のリージョン）で探し、`鍵: <指定> → <ARN>` と表示してから ARN で使う。
 
 鍵を指定しなければ、いまのリージョンにある N Suite の鍵（別名がアドレスで、署名用の secp256k1 の有効な鍵）を新しい順に並べ、番号で選ばせる。複数はカンマ区切り（`1,3`）、空で中止。
 

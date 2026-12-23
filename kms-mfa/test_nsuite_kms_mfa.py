@@ -2099,6 +2099,91 @@ class NextCommandTest(unittest.TestCase):
         self.assertIn(f'python3 nsuite_kms_mfa.py --profile admin allow-mfa-registration --user {USER} --hours 1', out)
 
 
+class LocalConnectionTest(unittest.TestCase):
+    """手元の PC・AI のエージェントから使うための共通オプション（--profile・--region・--account-id）。"""
+
+    MARK = NextCommandTest.MARK
+
+    def run_main(self, aws: FakeAws, argv: List[str]) -> Tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True)
+        return code, out.getvalue(), err.getvalue()
+
+    def check_aws(self) -> FakeAws:
+        return FakeAws({**check_responses('implicitDeny', 'allowed'), **key_lookup()})
+
+    def test_接続先がaccount_idと違えば何も呼ばずに止める(self) -> None:
+        aws = self.check_aws()
+        code, _, err = self.run_main(aws, ['--account-id', '210987654321', 'check', '--user', USER, '--key-arn', KEY_ARN])
+        self.assertEqual(code, tool.EXIT_ERROR)
+        self.assertEqual(aws.operations(), ['sts get-caller-identity'])
+        self.assertIn('210987654321', err)
+        self.assertIn(ACCOUNT, err)
+
+    def test_account_idが一致すれば続ける(self) -> None:
+        aws = self.check_aws()
+        code, _, _ = self.run_main(aws, ['--account-id', ACCOUNT, 'check', '--user', USER, '--key-arn', KEY_ARN])
+        self.assertEqual(code, tool.EXIT_OK)
+        self.assertIn('iam simulate-principal-policy', aws.operations())
+
+    def test_account_idが12桁でなければ引数の誤り(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            tool.main(['--account-id', '1234', 'check', '--user', USER, '--key-arn', KEY_ARN], aws=self.check_aws())
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_regionのリージョンで鍵を探す(self) -> None:
+        aws = self.check_aws()
+        self.run_main(aws, ['--region', 'us-west-2', 'check', '--user', USER, '--key-address', ADDRESS])
+        lookups = [r for s, o, _, r in aws.calls if (s, o) == ('kms', 'list-aliases')]
+        self.assertEqual(lookups, ['us-west-2'])
+
+    def test_regionが無ければ今までどおりaws_CLIの既定に任せる(self) -> None:
+        aws = self.check_aws()
+        self.run_main(aws, ['check', '--user', USER, '--key-address', ADDRESS])
+        lookups = [r for s, o, _, r in aws.calls if (s, o) == ('kms', 'list-aliases')]
+        self.assertEqual(lookups, [None])
+
+    def test_鍵のARNのリージョンはregionより優先する(self) -> None:
+        aws = self.check_aws()
+        self.run_main(aws, ['--region', 'us-west-2', 'check', '--user', USER, '--key-arn', KEY_ARN])
+        regions = {r for s, o, _, r in aws.calls if (s, o) in {('kms', 'get-key-policy'), ('kms', 'list-grants')}}
+        self.assertEqual(regions, {tool.parse_key_arn(KEY_ARN)[0]})
+
+    def test_共通のオプションはサブコマンドの後ろにも書ける(self) -> None:
+        aws = self.check_aws()
+        code, _, _ = self.run_main(aws, [
+            'check', '--user', USER, '--key-address', ADDRESS,
+            '--profile', 'admin', '--region', 'us-west-2', '--account-id', ACCOUNT,
+        ])
+        self.assertEqual(code, tool.EXIT_OK)
+        self.assertEqual(aws.operations()[0], 'sts get-caller-identity')
+        lookups = [r for s, o, _, r in aws.calls if (s, o) == ('kms', 'list-aliases')]
+        self.assertEqual(lookups, ['us-west-2'])
+
+    def test_次に貼るコマンドにregionとaccount_idも引き継ぐ(self) -> None:
+        secret = secret_file_args(self)
+        aws = FakeAws(onboard_responses())
+        _, out, _ = self.run_main(aws, [
+            'onboard', '--user', USER, '--key-arn', KEY_ARN, *secret, '--dry-run',
+            '--profile', 'admin', '--region', 'us-west-2', '--account-id', ACCOUNT,
+        ])
+        command = out[out.index(self.MARK):].splitlines()[1].strip()
+        self.assertEqual(
+            command,
+            f'python3 nsuite_kms_mfa.py --profile admin --region us-west-2 --account-id {ACCOUNT} '
+            f'onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}',
+        )
+
+    def test_対話できないときの中止の案内は標準エラーに出す(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tool.sys, 'stdin') as stdin, redirect_stdout(out), redirect_stderr(err):
+            stdin.isatty.return_value = False
+            self.assertFalse(tool.default_confirm('よろしいですか'))
+        self.assertEqual(out.getvalue(), '')
+        self.assertIn('--yes', err.getvalue())
+
+
 class HelpTest(unittest.TestCase):
     """--help だけで使えるようにする（顧客は1ファイルだけを置くので、AI のエージェントもコードでなくヘルプを読む）。"""
 
@@ -2109,9 +2194,17 @@ class HelpTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         return out.getvalue()
 
-    def test_全体のヘルプに終了コードとprofileの位置を書く(self) -> None:
+    def test_全体のヘルプに終了コードと手元のPCでの使い方を書く(self) -> None:
         out = self.help_of()
-        for expected in ['0 = 問題なし', '1 = 注意あり', '2 = 引数の誤り', '--profile <プロファイル名> check']:
+        for expected in [
+            '0 = 問題なし', '1 = 注意あり', '2 = 引数の誤り',
+            '--profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 check',
+        ]:
+            self.assertIn(expected, out)
+
+    def test_AIのエージェントに流させるときの注意を書く(self) -> None:
+        out = self.help_of()
+        for expected in ['AI', '--dry-run', '--yes', 'onboard', '人が流す']:
             self.assertIn(expected, out)
 
     def test_サブコマンドのヘルプに説明と例と終了コードを書く(self) -> None:
