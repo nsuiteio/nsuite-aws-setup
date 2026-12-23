@@ -193,11 +193,18 @@ class RegistrationDeadlineTest(unittest.TestCase):
         jst_1400 = datetime(2026, 10, 27, 5, 0, 0, tzinfo=timezone.utc)
         self.assertEqual(tool.registration_deadline(jst_1400, 2), '2026-10-27T07:00:00Z')
 
-    def test_期限の長さは0より大きく72時間以下(self) -> None:
-        for hours in [0, -1, 72.5]:
+    def test_期限の長さは0より大きく7日以下(self) -> None:
+        for hours in [0, -1, 168.5]:
             with self.subTest(hours=hours):
                 with self.assertRaises(tool.UsageError):
                     tool.registration_deadline(NOW, hours)
+
+    def test_他社に渡すときのために7日まで取れる(self) -> None:
+        self.assertEqual(tool.registration_deadline(NOW, 168), '2026-11-03T06:00:00Z')
+
+    def test_上限を超えたら日数でも伝える(self) -> None:
+        with self.assertRaisesRegex(tool.UsageError, '168 時間（7日）'):
+            tool.registration_deadline(NOW, 200)
 
     def test_日本時間の表示(self) -> None:
         self.assertEqual(tool.format_jst('2026-10-27T07:00:00Z'), '2026-10-27 16:00（日本時間）')

@@ -25,7 +25,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '2.0.0'
+VERSION = '2.1.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -40,7 +40,9 @@ TERRAFORM_TAG = ('ManagedBy', 'nsuite-kms-mfa-terraform')
 INLINE_POLICY_LIMIT = '2,048'
 # N Suite のウォレットは一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
 MFA_MAX_AGE_SECONDS = 3600
-MAX_REGISTRATION_HOURS = 72
+# 期限内はアクセスキーだけで MFA デバイスを追加できるので短いほど安全。他社に試用のアクセスキーを渡して
+# 先方の都合で登録してもらう場合に備えて、7日まで取れるようにする
+MAX_REGISTRATION_HOURS = 168
 # N Suite のウォレットが呼ぶ KMS の操作。N Suite のウォレット（nst-wallet の lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）で
 # 呼ぶ操作が変わったら、ここも合わせる
 NSUITE_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
@@ -127,7 +129,9 @@ def parse_key_arn(value: str) -> Tuple[str, str]:
 def registration_deadline(now: datetime, hours: float) -> str:
     """登録用ポリシーの期限（aws:CurrentTime と比べる UTC の ISO 8601）。"""
     if not 0 < hours <= MAX_REGISTRATION_HOURS:
-        raise UsageError(f'期限の長さは 0 より大きく {MAX_REGISTRATION_HOURS} 時間以下にしてください: {hours}')
+        raise UsageError(
+            f'期限の長さは 0 より大きく {MAX_REGISTRATION_HOURS} 時間（{MAX_REGISTRATION_HOURS // 24}日）以下にしてください: {hours}'
+        )
     deadline = now.astimezone(timezone.utc) + timedelta(hours=hours)
     return deadline.replace(microsecond=0).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -1320,7 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
     onboard.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
     onboard.add_argument('--path', help='新しく作るユーザーのパス（例: /sales/）')
-    onboard.add_argument('--registration-hours', type=float, default=1, help='MFA 登録の期限（時間、既定 1）')
+    onboard.add_argument('--registration-hours', type=float, default=1, help='署名者が MFA を登録できる期限（今から何時間か。既定 1、最長 168 = 7日）')
     onboard.add_argument(
         '--secret-file',
         type=os.path.expanduser,  # シェルを通さずに渡された ~ も展開する
@@ -1333,7 +1337,7 @@ def build_parser() -> argparse.ArgumentParser:
         'allow-mfa-registration', help='署名者が N Suite のウォレットで MFA を登録できるように、登録用ポリシーを期限付きで付ける'
     )
     allow.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
-    allow.add_argument('--hours', type=float, default=1, help='今から何時間、登録を許可するか（既定 1）')
+    allow.add_argument('--hours', type=float, default=1, help='今から何時間、登録を許可するか（既定 1、最長 168 = 7日）')
     allow.add_argument('--dry-run', action='store_true', help='表示するだけ')
     allow.add_argument('--yes', action='store_true', help='確認を省略する')
 
