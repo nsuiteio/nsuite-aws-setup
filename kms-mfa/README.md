@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
 
    ```bash
-   TAG=kms-mfa-v2.0.0
+   TAG=kms-mfa-v2.1.0
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
@@ -28,6 +28,15 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で作っておく。このツールは鍵を作らない。
 
 ### A. 新しく署名者を発行する
+
+始める前に、署名者が MFA を登録できる期限（`onboard` の `--registration-hours`。既定 1時間、最長 168時間 = 7日）を決める。期限内は、アクセスキーだけで MFA デバイスを登録できる。期限が長いほど、アクセスキーが漏れたときに第三者が先に MFA を登録できる時間も長くなるので、必要なだけにする。
+
+| 場面 | 期限の目安 |
+|---|---|
+| 社内の署名者に、その場で登録してもらう | 既定の1時間 |
+| 他社に N Suite のウォレットのテスト用のアクセスキーを渡し、先方の都合で登録してもらう | 先方が登録できる日までの日数（最長7日） |
+
+期限を過ぎても、管理者が `allow-mfa-registration` で許可し直せる。期限を長くした場合は、登録が済んだら手順4で登録用ポリシーを外す（外さないと、期限まではアクセスキーだけで別の MFA デバイスを追加できる）。
 
 | # | 担当 | やること |
 |---|---|---|
@@ -112,11 +121,23 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ### `onboard`: 署名者を発行する
 
+| オプション | 内容 |
+|---|---|
+| `--user` | 署名者の IAM ユーザー名（必須） |
+| `--key-arn` | 署名に使ってよい KMS 鍵の ARN（必須。複数指定できる） |
+| `--secret-file` | 新しいアクセスキーのシークレットを書き出すファイル（アクセスキーを作るときは必須。下の「シークレットの書き出し」） |
+| `--registration-hours` | 署名者が MFA を登録できる期限。今から何時間か（既定 1、最長 168 = 7日）。他社にテスト用のアクセスキーを渡すときなど、すぐ登録できない場合に延ばす。決め方は「使う流れ」の A |
+| `--path` | 新しく作る IAM ユーザーのパス（例: `/sales/`） |
+| `--dry-run` | 作るもの・変えるものを表示するだけ |
+| `--yes` | 確認のプロンプトを省く |
+
 ```bash
 # 先に作るものを確かめる
 python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
 python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
+# 他社に渡して7日以内に登録してもらう場合
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 168
 # 本人に渡したら消す（CloudShell のホームは、消すまで残り続ける）
 rm ~/nsuite-<ユーザー名>-access-key.txt
 ```
@@ -152,7 +173,7 @@ rm ~/nsuite-<ユーザー名>-access-key.txt
 python3 nsuite_kms_mfa.py allow-mfa-registration --user <ユーザー名> --hours 1
 ```
 
-署名者が N Suite のウォレットの QR コードで MFA を登録できるように、登録用ポリシー `NsuiteMfaRegistration` を、今から `--hours` 時間後を期限にして付ける（既にあれば期限を書き換える）。既に使っている署名者を切り替えるとき（「使う流れ」の B）と、`onboard` の登録期限に間に合わなかったときに使う。ユーザーに MFA デバイスが既にある場合は、QR コードでは登録できないので付けない（IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定する）。
+署名者が N Suite のウォレットの QR コードで MFA を登録できるように、登録用ポリシー `NsuiteMfaRegistration` を、今から `--hours` 時間後（既定 1、最長 168 = 7日）を期限にして付ける（既にあれば期限を書き換える）。既に使っている署名者を切り替えるとき（「使う流れ」の B）と、`onboard` の登録期限に間に合わなかったときに使う。ユーザーに MFA デバイスが既にある場合は、QR コードでは登録できないので付けない（IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定する）。
 
 ### `require-mfa`: 既に使っている署名者を MFA 必須に切り替える
 
