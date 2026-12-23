@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
 
    ```bash
-   TAG=kms-mfa-v2.1.0
+   TAG=kms-mfa-v2.1.1
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
