@@ -25,7 +25,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '2.1.0'
+VERSION = '2.1.1'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -1309,18 +1309,107 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
 
 # ---------------------------------------------------------------- 入口
 
+# --help だけで使えるようにする。顧客は Release のファイル1つだけを置くので、人も AI のエージェントもコードでなくヘルプを読む
+EXIT_CODES_HELP = (
+    '終了コード: 0 = 問題なし / 1 = 注意あり・中止した / 2 = 引数の誤り・AWS の呼び出しの失敗。'
+    '1 と 2 のときは、表示された ✗・!・エラーの内容を読んで対処する'
+)
+TOOL = 'python3 nsuite_kms_mfa.py'
+USER_AND_KEY = '--user <ユーザー名> --key-arn <KMS 鍵の ARN>'
+
+MAIN_EPILOG = f'''\
+使う順番（新しい署名者）: onboard → 署名者が N Suite のウォレットで MFA を登録 → check
+使う順番（既存の署名者を MFA 必須に）: allow-mfa-registration → 署名者が MFA を登録 → require-mfa → check
+各コマンドの使い方: {TOOL} <コマンド> --help
+
+CloudShell 以外で使うときは、--profile をコマンドの前に書く:
+  {TOOL} --profile <プロファイル名> check {USER_AND_KEY}
+
+{EXIT_CODES_HELP}
+'''
+
+CHECK_HELP = (
+    'MFA なし／ありで kms:Sign が許可されるかを確かめる（読み取り専用。何も変更しない）',
+    f'''\
+例:
+  {TOOL} check {USER_AND_KEY}
+
+IAM のポリシーを simulate し、キーポリシーとグラントも読んで、MFA なしで署名できる経路が無いかを判定する。
+
+{EXIT_CODES_HELP}
+''',
+)
+
+ONBOARD_HELP = (
+    '署名者の IAM ユーザー・KMS の許可（MFA 条件付き）・MFA 登録用ポリシー・アクセスキーを、無いものだけ作る',
+    f'''\
+例（まず --dry-run で作るものを確かめてから、外して実行する）:
+  {TOOL} onboard {USER_AND_KEY} --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
+  {TOOL} onboard {USER_AND_KEY} --secret-file ~/nsuite-<ユーザー名>-access-key.txt
+  他社に渡して7日以内に MFA を登録してもらうなら --registration-hours 168
+
+注意:
+  - シークレットは画面に出さず --secret-file のファイルにだけ書く。cat などで画面に出さず、別の経路で渡したら消す
+  - AI のエージェントはファイルを読めるので、読ませない手立てが無ければ、--dry-run を外した実行は人が流す
+  - MFA 登録の期限を延ばしたら、登録が済んだあと check で登録用ポリシーを外す
+
+{EXIT_CODES_HELP}
+''',
+)
+
+ALLOW_HELP = (
+    '署名者が N Suite のウォレットで MFA を登録できるように、登録用ポリシーを期限付きで付ける',
+    f'''\
+例（まず --dry-run で確かめてから、外して実行する）:
+  {TOOL} allow-mfa-registration --user <ユーザー名> --hours 1 --dry-run
+  {TOOL} allow-mfa-registration --user <ユーザー名> --hours 1
+
+既存の署名者を MFA 必須に切り替えるときと、onboard の登録期限に間に合わなかったときに使う。
+MFA デバイスが既にあるユーザーには付けない（IAM コンソールで登録し、ウォレットでは「ARN を入力」）。
+
+{EXIT_CODES_HELP}
+''',
+)
+
+REQUIRE_HELP = (
+    '既存の署名者を、どの KMS 鍵でも MFA なしでは署名できないようにする（拒否のポリシーを足し、登録用ポリシーを外す）',
+    f'''\
+例（まず --dry-run で、いまと適用後の判定を確かめてから、外して実行する）:
+  {TOOL} require-mfa {USER_AND_KEY} --dry-run
+  {TOOL} require-mfa {USER_AND_KEY}
+
+注意:
+  - 署名者が使うすべての PC・ブラウザの N Suite のウォレットで、MFA の設定を済ませてから流す。
+    ウォレット側の設定は AWS からは見えず、済んでいない環境では署名もアドレスの取得もできなくなる
+  - 同じ IAM ユーザーを MFA に未対応の用途（N Suite モバイルアプリなど）にも使っていると、それも止まる
+
+{EXIT_CODES_HELP}
+''',
+)
+
+
+def add_command(sub: Any, name: str, texts: Tuple[str, str]) -> argparse.ArgumentParser:
+    summary, epilog = texts
+    return sub.add_parser(
+        name, help=summary, description=summary, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description='N Suite の AWS KMS 署名の MFA 設定を検証・発行する')
+    parser = argparse.ArgumentParser(
+        description='N Suite の AWS KMS 署名の MFA 設定を検証・発行する',
+        epilog=MAIN_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument('--version', action='version', version=f'nsuite_kms_mfa.py {VERSION}')
-    parser.add_argument('--profile', help='aws CLI のプロファイル（CloudShell では不要）')
+    parser.add_argument('--profile', help='aws CLI のプロファイル（CloudShell では不要。コマンドの前に書く）')
     sub = parser.add_subparsers(dest='command', required=True)
 
-    check = sub.add_parser('check', help='MFA なし／ありで kms:Sign が許可されるかを確かめる（読み取り専用）')
+    check = add_command(sub, 'check', CHECK_HELP)
     check.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
     check.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
 
-    onboard = sub.add_parser('onboard', help='署名者の IAM ユーザー・KMS の許可・登録用ポリシー・アクセスキーを作る')
+    onboard = add_command(sub, 'onboard', ONBOARD_HELP)
     onboard.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
     onboard.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
     onboard.add_argument('--path', help='新しく作るユーザーのパス（例: /sales/）')
@@ -1333,15 +1422,13 @@ def build_parser() -> argparse.ArgumentParser:
     onboard.add_argument('--dry-run', action='store_true', help='作るもの・変えるものを表示するだけ')
     onboard.add_argument('--yes', action='store_true', help='確認を省略する')
 
-    allow = sub.add_parser(
-        'allow-mfa-registration', help='署名者が N Suite のウォレットで MFA を登録できるように、登録用ポリシーを期限付きで付ける'
-    )
+    allow = add_command(sub, 'allow-mfa-registration', ALLOW_HELP)
     allow.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
     allow.add_argument('--hours', type=float, default=1, help='今から何時間、登録を許可するか（既定 1、最長 168 = 7日）')
     allow.add_argument('--dry-run', action='store_true', help='表示するだけ')
     allow.add_argument('--yes', action='store_true', help='確認を省略する')
 
-    require = sub.add_parser('require-mfa', help='既存の署名者を、MFA なしでは署名できないようにする')
+    require = add_command(sub, 'require-mfa', REQUIRE_HELP)
     require.add_argument('--user', required=True, help='署名者の IAM ユーザー名')
     require.add_argument('--key-arn', required=True, action='append', help='KMS 鍵の ARN（複数指定できる）')
     require.add_argument('--dry-run', action='store_true', help='いまと適用後の判定、変えるものを表示するだけ')

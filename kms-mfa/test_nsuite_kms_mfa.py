@@ -1690,6 +1690,53 @@ class VersionTest(unittest.TestCase):
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
 
 
+class HelpTest(unittest.TestCase):
+    """--help だけで使えるようにする（顧客は1ファイルだけを置くので、AI のエージェントもコードでなくヘルプを読む）。"""
+
+    def help_of(self, *argv: str) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            tool.main([*argv, '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        return out.getvalue()
+
+    def test_全体のヘルプに終了コードとprofileの位置を書く(self) -> None:
+        out = self.help_of()
+        for expected in ['0 = 問題なし', '1 = 注意あり', '2 = 引数の誤り', '--profile <プロファイル名> check']:
+            self.assertIn(expected, out)
+
+    def test_サブコマンドのヘルプに説明と例と終了コードを書く(self) -> None:
+        for command in ['check', 'onboard', 'allow-mfa-registration', 'require-mfa']:
+            with self.subTest(command=command):
+                out = self.help_of(command)
+                self.assertIn(f'python3 nsuite_kms_mfa.py {command} ', out)
+                self.assertIn('終了コード', out)
+
+    def test_checkは読み取り専用と書く(self) -> None:
+        self.assertIn('読み取り専用', self.help_of('check'))
+
+    def test_変更を伴うコマンドはdry_runから始める例を書く(self) -> None:
+        for command in ['onboard', 'allow-mfa-registration', 'require-mfa']:
+            with self.subTest(command=command):
+                out = self.help_of(command)
+                self.assertLess(out.index('--dry-run'), out.index('--yes') if '--yes' in out else len(out))
+                self.assertIn('まず --dry-run', out)
+
+    def test_onboardはシークレットのファイルを画面に出さないと書く(self) -> None:
+        out = self.help_of('onboard')
+        self.assertIn('cat', out)
+        self.assertIn('AI', out)
+
+    def test_require_mfaは全環境でMFAを設定してから流すと書く(self) -> None:
+        out = self.help_of('require-mfa')
+        self.assertIn('すべての PC・ブラウザ', out)
+
+    def test_ヘルプの改行を崩さない(self) -> None:
+        # 例のコマンドが折り返されると、そのまま貼って実行できない
+        out = self.help_of('onboard')
+        self.assertIn('python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN>', out)
+
+
 class AwsCliMissingTest(unittest.TestCase):
     def test_awsコマンドが無ければAwsErrorにする(self) -> None:
         def runner(args: List[str], **_: Any) -> Any:
