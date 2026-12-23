@@ -25,7 +25,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 
 ## 使う流れ
 
-KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で作っておく。このツールは鍵を作らない。
+KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli)）で作っておく。このツールは鍵を作らない。kms-key の `create` が表示する鍵 ARN を、`--key-arn` にそのまま渡せる。
 
 ### A. 新しく署名者を発行する
 
