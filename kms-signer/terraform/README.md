@@ -1,17 +1,17 @@
-# KMS MFA の Terraform モジュール（任意）
+# KMS 署名者の Terraform モジュール（任意）
 
 署名者の IAM ユーザーと、その KMS の許可（`NsuiteKmsSign`）・MFA 必須の拒否（`NsuiteRequireMfa`）を Terraform で宣言するモジュール。「誰に・どの鍵の署名を許し、MFA 必須にしたか」を、別の台帳ではなく git で管理できる。
 
-**使うかどうかは任意**。CloudShell や IAM コンソールで設定している場合は、このモジュールは要らない（[kms-mfa の README](../README.md) の手順のまま）。
+**使うかどうかは任意**。CloudShell や IAM コンソールで設定している場合は、このモジュールは要らない（[kms-signer の README](../README.md) の手順のまま）。
 
-ポリシーの文面は `nsuite_kms_mfa.py` と同じ（テストで一致を確かめている）。
+ポリシーの文面は `nsuite_kms_signer.py` と同じ（テストで一致を確かめている）。
 
 ## 分担
 
 | 何を | どこで |
 |---|---|
 | IAM ユーザー、`NsuiteKmsSign`、`NsuiteRequireMfa` | このモジュール |
-| アクセスキーの発行、MFA の登録の許可（期限付きの登録用ポリシー）、`check` | `nsuite_kms_mfa.py` |
+| アクセスキーの発行、MFA の登録の許可（期限付きの登録用ポリシー）、`check` | `nsuite_kms_signer.py` |
 
 アクセスキーを Terraform で作らないのは、シークレットが tfstate に平文で残るため。登録用ポリシーは期限付きで、宣言して管理するものではないため。
 
@@ -21,7 +21,7 @@
 
 ```hcl
 module "nsuite_signers" {
-  source = "git::https://github.com/nsuiteio/nsuite-aws-setup.git//kms-mfa/terraform?ref=kms-mfa-v2.4.0"
+  source = "git::https://github.com/nsuiteio/nsuite-aws-setup.git//kms-signer/terraform?ref=kms-signer-v3.0.0"
 
   signers = {
     "tanaka-signer" = {
@@ -46,7 +46,7 @@ module "nsuite_signers" {
 | `user_arns` | 署名者の IAM ユーザーの ARN |
 | `onboard_commands` | `apply` の後に流す `onboard` のコマンド（`--dry-run` 付き。シークレットの書き出し先は `~/nsuite-<ユーザー名>-access-key.txt`） |
 
-- `ref` は使う版のタグ（`kms-mfa-v<版>`）。[Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) の `nsuite_kms_mfa.py` と同じ版を使う
+- `ref` は使う版のタグ（`kms-signer-v<版>`）。[Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) の `nsuite_kms_signer.py` と同じ版を使う
 - 必要な版: Terraform 1.3 以上、AWS プロバイダー（`hashicorp/aws`）5.44 以上
 - GitHub に出られない環境では、このディレクトリ（`modules/` を含む）をコピーして `source = "./modules/nsuite-signers"` のように参照してもよい
 
@@ -61,9 +61,9 @@ module "nsuite_signers" {
 
 ### 同じ署名者を2通りで管理しない
 
-このモジュールで作った IAM ユーザーには、タグ `ManagedBy = nsuite-kms-mfa-terraform` が付く。`nsuite_kms_mfa.py` はこのタグを見て、`NsuiteKmsSign`・`NsuiteRequireMfa` を変える操作（`onboard` で別の鍵を足す、`require-mfa` で拒否を付ける）を何も変えずに止める。ここで変えても、次の `apply` で戻されるため。IAM コンソールで直接書き換えた場合も、次の `apply` で戻る。
+このモジュールで作った IAM ユーザーには、タグ `ManagedBy = nsuite-kms-signer-terraform` が付く。`nsuite_kms_signer.py` はこのタグを見て、`NsuiteKmsSign`・`NsuiteRequireMfa` を変える操作（`onboard` で別の鍵を足す、`require-mfa` で拒否を付ける）を何も変えずに止める。ここで変えても、次の `apply` で戻されるため。IAM コンソールで直接書き換えた場合も、次の `apply` で戻る。
 
-`ref` の版と `nsuite_kms_mfa.py` の版は同じにする。違うと文面が食い違い、`onboard`・`require-mfa` が「文面がこの版と違います」と止まる（`ref` をそろえて `apply` すれば解ける）。
+`ref` の版と `nsuite_kms_signer.py` の版は同じにする。違うと文面が食い違い、`onboard`・`require-mfa` が「文面がこの版と違います」と止まる（`ref` をそろえて `apply` すれば解ける）。
 
 ### 署名者を外すと消えるもの
 
@@ -105,9 +105,9 @@ import {
 ## 開発
 
 ```bash
-cd kms-mfa/terraform
+cd kms-signer/terraform
 terraform init -backend=false
 terraform test      # AWS には接続しない（mock_provider。Terraform 1.7 以上）
 ```
 
-ポリシーの文面が `nsuite_kms_mfa.py` と同じかは、`kms-mfa/test_terraform_contract.py` で確かめる（terraform が無ければ skip。CI では `KMS_MFA_REQUIRE_TERRAFORM=1` で失敗にする）。
+ポリシーの文面が `nsuite_kms_signer.py` と同じかは、`kms-signer/test_terraform_contract.py` で確かめる（terraform が無ければ skip。CI では `KMS_SIGNER_REQUIRE_TERRAFORM=1` で失敗にする）。

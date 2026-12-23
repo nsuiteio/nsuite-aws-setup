@@ -1,5 +1,5 @@
 # 署名者に付けるインラインポリシーの文面だけを作る（プロバイダーを使わない）。
-# 文面は nsuite_kms_mfa.py の build_kms_policy・build_require_mfa_policy と同じにする
+# 文面は nsuite_kms_signer.py の build_kms_policy・build_require_mfa_policy と同じにする
 # （test_terraform_contract.py で一致を確かめている。変えるときは両方を変える）。
 
 locals {

@@ -1,15 +1,15 @@
-name: kms-mfa-test
+name: kms-signer-test
 
 on:
   pull_request:
     branches: [main]
     paths:
-      - kms-mfa/**
-      - .github/workflows/kms-mfa-test.yml
+      - kms-signer/**
+      - .github/workflows/kms-signer-test.yml
   push:
     branches: [main]
     paths:
-      - kms-mfa/**
+      - kms-signer/**
 
 permissions:
   contents: read
@@ -36,10 +36,10 @@ jobs:
       # aws CLI はランナーのイメージに入っている。引数の形の検証（test_cli_contract.py）を skip させない
       - name: Run tests
         env:
-          KMS_MFA_REQUIRE_AWS_CLI: '1'
+          KMS_SIGNER_REQUIRE_AWS_CLI: '1'
         run: |
           aws --version
-          python -m coverage run --branch --include='kms-mfa/nsuite_kms_mfa.py' -m unittest discover -s kms-mfa -v
+          python -m coverage run --branch --include='kms-signer/nsuite_kms_signer.py' -m unittest discover -s kms-signer -v
 
       - name: Coverage
         run: python -m coverage report -m --fail-under=90
@@ -65,13 +65,13 @@ jobs:
           terraform_wrapper: false
 
       - name: Format
-        run: terraform fmt -check -recursive kms-mfa/terraform
+        run: terraform fmt -check -recursive kms-signer/terraform
 
       # override ファイルで、プロバイダーの版を下限に固定する（モジュールの利用者には影響しない。CI の中だけで作る）
       - name: Pin the AWS provider
         if: matrix.aws-provider != 'latest'
         run: |
-          cat > kms-mfa/terraform/ci_override.tf <<EOF
+          cat > kms-signer/terraform/ci_override.tf <<EOF
           terraform {
             required_providers {
               aws = {
@@ -84,15 +84,15 @@ jobs:
 
       # mock_provider で、AWS に接続せずにモジュールが作るものを確かめる
       - name: Validate and test
-        working-directory: kms-mfa/terraform
+        working-directory: kms-signer/terraform
         run: |
           terraform init -backend=false -input=false
           terraform validate
           terraform test
 
-      # モジュールが書くポリシーの文面が nsuite_kms_mfa.py と同じかを確かめる。skip させない
+      # モジュールが書くポリシーの文面が nsuite_kms_signer.py と同じかを確かめる。skip させない
       - name: Contract test
         env:
-          KMS_MFA_REQUIRE_TERRAFORM: '1'
-        working-directory: kms-mfa
+          KMS_SIGNER_REQUIRE_TERRAFORM: '1'
+        working-directory: kms-signer
         run: python -m unittest test_terraform_contract -v

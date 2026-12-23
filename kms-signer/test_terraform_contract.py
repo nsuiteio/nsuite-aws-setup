@@ -5,7 +5,7 @@ terraform/modules/policies はプロバイダーを使わないので、一時�
 NsuiteKmsSign を書き、いまの文面と dict で比べて「変更なし」を決めるので、Terraform が書いた文面が
 これと一致しないと、Terraform 管理の署名者に onboard を流したときに止まってしまう。
 
-terraform が無い環境では skip する。CI では KMS_MFA_REQUIRE_TERRAFORM=1 を付けて、skip ではなく失敗にする。
+terraform が無い環境では skip する。CI では KMS_SIGNER_REQUIRE_TERRAFORM=1 を付けて、skip ではなく失敗にする。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from typing import Dict, List
 
-import nsuite_kms_mfa as tool
+import nsuite_kms_signer as tool
 
 POLICIES_MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'terraform', 'modules', 'policies')
 KEY_A = 'arn:aws:kms:ap-northeast-1:123456789012:key/aaaaaaaa-0000-0000-0000-000000000000'
@@ -53,9 +53,9 @@ class TerraformContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if shutil.which('terraform') is None:
-            if os.environ.get('KMS_MFA_REQUIRE_TERRAFORM') == '1':
-                raise AssertionError('KMS_MFA_REQUIRE_TERRAFORM=1 なのに terraform コマンドが無い')
-            raise unittest.SkipTest('terraform コマンドが無いので skip（CI では KMS_MFA_REQUIRE_TERRAFORM=1 で失敗にする）')
+            if os.environ.get('KMS_SIGNER_REQUIRE_TERRAFORM') == '1':
+                raise AssertionError('KMS_SIGNER_REQUIRE_TERRAFORM=1 なのに terraform コマンドが無い')
+            raise unittest.SkipTest('terraform コマンドが無いので skip（CI では KMS_SIGNER_REQUIRE_TERRAFORM=1 で失敗にする）')
 
     def test_鍵が1つでもPython版と同じ文面になる(self) -> None:
         # 鍵が1つでも Resource は配列のまま（Python 版も配列で書く）

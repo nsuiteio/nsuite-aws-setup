@@ -14,7 +14,7 @@ N Suite の鍵は、KMS の非対称鍵（`ECC_SECG_P256K1`・`SIGN_VERIFY`）�
 使う版（タグ `kms-key-v<版>`）を [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から選んで取得する。CloudShell でも手元の PC でも同じ。
 
 ```bash
-TAG=kms-key-v1.0.0
+TAG=kms-key-v1.0.1
 rm -f nsuite_kms_key.py   # 前に置いた版が残っていれば消す
 curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_key.py"
 python3 nsuite_kms_key.py --version
@@ -67,7 +67,7 @@ python3 nsuite_kms_key.py --profile <プロファイル名> --region ap-northeas
 ## 使う流れ
 
 1. `create` で鍵を作る（下の「`create`」）
-2. 署名者の IAM ユーザーを発行する: [kms-mfa](../kms-mfa/README.md) の `onboard` の `--key-arn` に、`create` が表示した鍵 ARN を渡す
+2. 署名者の IAM ユーザーを発行する: [kms-signer](../kms-signer/README.md) の `onboard` の `--key-arn` に、`create` が表示した鍵 ARN を渡す
 3. N Suite のウォレットに、`create` が表示したアドレスを登録する
 
 ## 使い方
@@ -89,7 +89,7 @@ python3 nsuite_kms_key.py create --tag 用途:出金 --tag 部署:経理
 1. 作る鍵のアカウント・リージョン・仕様・タグを表示する
 2. 確認のプロンプトに答えると、鍵を作る（`ECC_SECG_P256K1`・`SIGN_VERIFY`・鍵の素材は KMS が作る。説明は `N Suite signing key`。キーポリシーは KMS の既定）
 3. 公開鍵からアドレスを求め、別名 `alias/<アドレス>` を付ける
-4. アドレス・鍵 ID・鍵 ARN と、次にやること（kms-mfa の `onboard`、ウォレットへの登録）を表示する
+4. アドレス・鍵 ID・鍵 ARN と、次にやること（kms-signer の `onboard`、ウォレットへの登録）を表示する
 
 ```
 鍵を作りました

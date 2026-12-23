@@ -24,7 +24,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 TOOL_NAME = 'nsuite_kms_key.py'
 
 KEY_SPEC = 'ECC_SECG_P256K1'
@@ -416,7 +416,7 @@ def print_next_steps(ctx: Context, key_arn: str) -> None:
     ctx.out.say()
     ctx.out.say('次にやること:')
     ctx.out.say(
-        f'  - 署名者を発行する（kms-mfa）: python3 nsuite_kms_mfa.py onboard --user <ユーザー名> '
+        f'  - 署名者を発行する（kms-signer）: python3 nsuite_kms_signer.py onboard --user <ユーザー名> '
         f'--key-arn {key_arn} --secret-file <書き出し先>'
     )
     ctx.out.say('  - N Suite のウォレットに、上のアドレスを登録する')
@@ -669,7 +669,7 @@ TOOL = f'python3 {TOOL_NAME}'
 KEY_ID_ARG = '--key-id <鍵 ID または鍵 ARN>'
 
 MAIN_EPILOG = f'''\
-使う順番: create で鍵を作る → 表示された鍵 ARN で署名者を発行する（python3 nsuite_kms_mfa.py onboard）
+使う順番: create で鍵を作る → 表示された鍵 ARN で署名者を発行する（python3 nsuite_kms_signer.py onboard）
           → 表示されたアドレスを N Suite のウォレットに登録する
 各コマンドの使い方: {TOOL} <コマンド> --help
 

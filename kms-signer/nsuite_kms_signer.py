@@ -4,10 +4,10 @@
 AWS CloudShell にこのファイルをアップロードして、そのまま実行できる（Python 3.9 以上と AWS CLI v2 だけを使う）。
 使い方は同じフォルダの README.md を参照。
 
-  python3 nsuite_kms_mfa.py check --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…>
-  python3 nsuite_kms_mfa.py onboard --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file <書き出し先> --dry-run
-  python3 nsuite_kms_mfa.py allow-mfa-registration --user <IAM ユーザー名> --hours 1
-  python3 nsuite_kms_mfa.py require-mfa --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…> --dry-run
+  python3 nsuite_kms_signer.py check --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…>
+  python3 nsuite_kms_signer.py onboard --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file <書き出し先> --dry-run
+  python3 nsuite_kms_signer.py allow-mfa-registration --user <IAM ユーザー名> --hours 1
+  python3 nsuite_kms_signer.py require-mfa --user <IAM ユーザー名> --key-address <鍵のアドレス 0x…> --dry-run
 
 鍵は --key-address（アドレス）・--key-alias（別名）・--key-arn（ARN）のどれでも指定できる。
 --dry-run の後には、--dry-run を外した次のコマンドを表示する。
@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '2.4.0'
+VERSION = '3.0.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -38,9 +38,9 @@ LEGACY_REGISTRATION_POLICY_NAME = 'NWalletMfaRegistration'
 REGISTRATION_POLICY_NAMES = (REGISTRATION_POLICY_NAME, LEGACY_REGISTRATION_POLICY_NAME)
 # 既存の署名者を MFA 必須に切り替える拒否のポリシー（require-mfa が付ける）
 REQUIRE_MFA_POLICY_NAME = 'NsuiteRequireMfa'
-# Terraform のモジュール（kms-mfa/terraform）で作った署名者に付くタグ。NsuiteKmsSign・NsuiteRequireMfa を
+# Terraform のモジュール（kms-signer/terraform）で作った署名者に付くタグ。NsuiteKmsSign・NsuiteRequireMfa を
 # このツールで書き換えると次の apply で戻されるため、付いていれば書き換えずに止める。値は main.tf と合わせる
-TERRAFORM_TAG = ('ManagedBy', 'nsuite-kms-mfa-terraform')
+TERRAFORM_TAG = ('ManagedBy', 'nsuite-kms-signer-terraform')
 # IAM ユーザーのインラインポリシーの合計の上限（空白は数えない）
 INLINE_POLICY_LIMIT = '2,048'
 # N Suite のウォレットは一時認証情報を1時間で取得するため、これより短い MultiFactorAuthAge は署名が途中で拒否される
@@ -468,7 +468,7 @@ def is_terraform_managed(user: Optional[Dict[str, Any]]) -> bool:
 def print_terraform_managed(user_name: str, guidance: str) -> None:
     key, value = TERRAFORM_TAG
     print(
-        f'\n! {user_name} は Terraform（kms-mfa/terraform のモジュール）で管理されています（タグ {key} = {value}）。'
+        f'\n! {user_name} は Terraform（kms-signer/terraform のモジュール）で管理されています（タグ {key} = {value}）。'
         f'ここで変えると次の terraform apply で戻されるため、何も変えずに止めました。\n  {guidance}'
     )
 
@@ -476,8 +476,8 @@ def print_terraform_managed(user_name: str, guidance: str) -> None:
 def outdated_policy_guidance(policy_name: str) -> str:
     """Terraform が書いた文面がこの版と違うとき（モジュールの ref とこのファイルの版がずれている）の案内。"""
     return (
-        f'{policy_name} の文面が、この nsuite_kms_mfa.py（{VERSION}）と違います。Terraform のモジュールの source を'
-        f' ?ref=kms-mfa-v{VERSION} にそろえて apply してから、実行し直してください。'
+        f'{policy_name} の文面が、この nsuite_kms_signer.py（{VERSION}）と違います。Terraform のモジュールの source を'
+        f' ?ref=kms-signer-v{VERSION} にそろえて apply してから、実行し直してください。'
     )
 
 
@@ -636,7 +636,7 @@ def _shell_word(word: str) -> str:
 
 def tool_command(connection: Optional[Connection], command: str, *options: str) -> str:
     """このツールのコマンド。接続先の指定（--profile など）はサブコマンドの前に置く。"""
-    words = ['python3', 'nsuite_kms_mfa.py', *(connection.words() if connection else []), command, *options]
+    words = ['python3', 'nsuite_kms_signer.py', *(connection.words() if connection else []), command, *options]
     return ' '.join(_shell_word(word) for word in words)
 
 
@@ -1601,7 +1601,7 @@ EXIT_CODES_HELP = (
     '終了コード: 0 = 問題なし / 1 = 注意あり・中止した / 2 = 引数の誤り・AWS の呼び出しの失敗。'
     '1 と 2 のときは、表示された ✗・!・エラーの内容を読んで対処する'
 )
-TOOL = 'python3 nsuite_kms_mfa.py'
+TOOL = 'python3 nsuite_kms_signer.py'
 USER_AND_KEY = '--user <ユーザー名> --key-address <鍵のアドレス 0x…>'
 
 MAIN_EPILOG = f'''\
@@ -1736,7 +1736,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=MAIN_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument('--version', action='version', version=f'nsuite_kms_mfa.py {VERSION}')
+    parser.add_argument('--version', action='version', version=f'nsuite_kms_signer.py {VERSION}')
     add_connection_options(parser, suppress=False)
     sub = parser.add_subparsers(dest='command', required=True)
 

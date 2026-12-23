@@ -1,10 +1,10 @@
-# KMS MFA 設定ツール（インフラ担当向け）
+# KMS 署名者の設定ツール（インフラ担当向け）
 
 N Suite の AWS KMS 署名（アクセスキー方式）で、署名に MFA を必須にする設定を、発行・切り替え・確認するためのスクリプト。
 
 N Suite のウォレットは、MFA を設定した鍵ではアクセスキーと認証アプリの6桁のコードで STS `GetSessionToken` を呼び、1時間有効な一時認証情報で KMS に署名する。KMS の許可に MFA の条件を付ければ、**アクセスキーが単体で流出しても署名できなくなる**。ただし条件が1つ抜けているだけで MFA は意味がなくなるため、このツールで設定と確認を行う。
 
-- `nsuite_kms_mfa.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない
+- `nsuite_kms_signer.py` の1ファイルだけで動く。Python 3.9 以上と AWS CLI v2 だけを使い、インストールは要らない
 - **AWS CloudShell でも、手元の PC でも動く**。手元では、AI のエージェント（Claude Code など）に流させることもできる（下の「AI のエージェントに流させる」）
 - 変更を伴うコマンドは `--dry-run` で、作るもの・変えるものを先に表示できる
 - 何度流しても同じ結果になる。既にあるものは作り直さず「変更なし」と表示する
@@ -12,16 +12,16 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 
 ## 取得する
 
-使う版（タグ `kms-mfa-v<版>`）を [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から選んで取得する。CloudShell でも手元の PC でも同じ。
+使う版（タグ `kms-signer-v<版>`）を [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から選んで取得する。CloudShell でも手元の PC でも同じ。
 
 ```bash
-TAG=kms-mfa-v2.4.0
-rm -f nsuite_kms_mfa.py   # 前に置いた版が残っていれば消す
-curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
-python3 nsuite_kms_mfa.py --version
+TAG=kms-signer-v3.0.0
+rm -f nsuite_kms_signer.py   # 前に置いた版が残っていれば消す
+curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_signer.py"
+python3 nsuite_kms_signer.py --version
 ```
 
-CloudShell からインターネットに出られない場合は、手元で取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置く。同じ名前のファイルがあるとアップロードは失敗するので、先に `rm ~/nsuite_kms_mfa.py` で消す。
+CloudShell からインターネットに出られない場合は、手元で取得したファイルを CloudShell の「アクション」→「ファイルのアップロード」で置く。同じ名前のファイルがあるとアップロードは失敗するので、先に `rm ~/nsuite_kms_signer.py` で消す。
 
 ## 使う場所
 
@@ -37,7 +37,7 @@ AWS CLI v2 と Python 3.9 以上が要る。AWS IAM Identity Center（SSO）な�
 
 ```bash
 aws sso login --profile <プロファイル名>
-python3 nsuite_kms_mfa.py --profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 check --user <ユーザー名> --key-address <鍵のアドレス 0x…>
+python3 nsuite_kms_signer.py --profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 check --user <ユーザー名> --key-address <鍵のアドレス 0x…>
 ```
 
 | オプション | 内容 |
@@ -55,7 +55,7 @@ python3 nsuite_kms_mfa.py --profile <プロファイル名> --account-id <12桁>
 - **`onboard` の本実行は人が流す**: シークレットは画面に出さずファイルにだけ書くので会話には入らないが、エージェントはシェルでファイルを読める（下の「シークレットの書き出し」）。`check`・`allow-mfa-registration`・`require-mfa` と、`onboard --dry-run` はエージェントに流させてよい
 - 判定は人向けの表で出す。合否は終了コード（0 = 問題なし、1 = 注意あり）で判定できる
 
-`python3 nsuite_kms_mfa.py --help` にも同じ流れを書いてある。
+`python3 nsuite_kms_signer.py --help` にも同じ流れを書いてある。
 
 ## 使う流れ
 
@@ -147,7 +147,7 @@ KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](htt
 ### `check`: MFA が効いているか確かめる（読み取り専用）
 
 ```bash
-python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-address <鍵のアドレス 0x…>
+python3 nsuite_kms_signer.py check --user <署名者の IAM ユーザー名> --key-address <鍵のアドレス 0x…>
 ```
 
 - 判定するのは指定した鍵だけ（複数指定できる）。N Suite のウォレットは使えるすべての鍵で MFA なしの署名を試して警告するので、ウォレットで使う鍵はすべて指定する。`require-mfa` の後は拒否がすべての鍵に掛かるため、指定した鍵の結果がほかの鍵にも当てはまる
@@ -194,11 +194,11 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ```bash
 # 先に作るものを確かめる
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
+python3 nsuite_kms_signer.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
+python3 nsuite_kms_signer.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
 # 他社に渡して7日以内に登録してもらう場合
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 168
+python3 nsuite_kms_signer.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 168
 # 本人に渡したら消す（CloudShell のホームは、消すまで残り続ける）
 rm ~/nsuite-<ユーザー名>-access-key.txt
 ```
@@ -226,12 +226,12 @@ rm ~/nsuite-<ユーザー名>-access-key.txt
 
 `onboard` は許可を足すだけなので、**既に MFA なしで署名できる署名者に流しても、署名に MFA は必須にならない**。確認のプロンプトの前に、MFA なしの経路（IAM のポリシー・キーポリシー・グラント）を調べ、残っていれば `!` で示して `require-mfa` のコマンドを表示し、終了コード 1 で終わる（発行は止めない。`--dry-run` でも出る）。調べる権限（`iam:SimulatePrincipalPolicy`・`kms:GetKeyPolicy`・`kms:ListGrants`）が無いときも、発行は続けて「確かめきれませんでした」と出し、終了コード 1 にする。
 
-[Terraform のモジュール](terraform/README.md)で作った署名者（タグ `ManagedBy = nsuite-kms-mfa-terraform`）で `NsuiteKmsSign` を変える計画になったとき（別の鍵を足すなど）は、何も変えずに止めて終了コード 1 で終わる（`--dry-run` でも出る）。変えても次の `terraform apply` で戻されるため。鍵は Terraform の `key_arns` に足し、同じ鍵で実行し直すと、登録用ポリシーとアクセスキーだけを発行する。鍵が同じでも、モジュールの版（`ref`）とこのツールの版が違って文面が食い違うときは止まるので、`ref` をそろえて `apply` する。
+[Terraform のモジュール](terraform/README.md)で作った署名者（タグ `ManagedBy = nsuite-kms-signer-terraform`）で `NsuiteKmsSign` を変える計画になったとき（別の鍵を足すなど）は、何も変えずに止めて終了コード 1 で終わる（`--dry-run` でも出る）。変えても次の `terraform apply` で戻されるため。鍵は Terraform の `key_arns` に足し、同じ鍵で実行し直すと、登録用ポリシーとアクセスキーだけを発行する。鍵が同じでも、モジュールの版（`ref`）とこのツールの版が違って文面が食い違うときは止まるので、`ref` をそろえて `apply` する。
 
 ### `allow-mfa-registration`: MFA の登録を許可する
 
 ```bash
-python3 nsuite_kms_mfa.py allow-mfa-registration --user <ユーザー名> --hours 1
+python3 nsuite_kms_signer.py allow-mfa-registration --user <ユーザー名> --hours 1
 ```
 
 署名者が N Suite のウォレットの QR コードで MFA を登録できるように、登録用ポリシー `NsuiteMfaRegistration` を、今から `--hours` 時間後（既定 1、最長 168 = 7日）を期限にして付ける（既にあれば期限を書き換える）。既に使っている署名者を切り替えるとき（「使う流れ」の B）と、`onboard` の登録期限に間に合わなかったときに使う。ユーザーに MFA デバイスが既にある場合は、QR コードでは登録できないので付けない（IAM コンソールで登録し、N Suite のウォレットでは「ARN を入力」で設定する）。
@@ -240,9 +240,9 @@ python3 nsuite_kms_mfa.py allow-mfa-registration --user <ユーザー名> --hour
 
 ```bash
 # 先に、いまと適用後の判定を確かめる
-python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…> --dry-run
+python3 nsuite_kms_signer.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…> --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…>
+python3 nsuite_kms_signer.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…>
 ```
 
 署名者に、インラインポリシー `NsuiteRequireMfa` を付ける。MFA が無いとき（長期キー・MFA なしのセッション）と、MFA から1時間を超えたときに、**すべての鍵**の `kms:Sign`・`kms:CreateGrant`・`kms:PutKeyPolicy` を拒否する。文面は固定で、手作業で切り替えるときに IAM コンソールで貼る JSON と同じ（テストで一致を確かめている）。
@@ -284,7 +284,7 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <�
 - 確認のプロンプトで、署名者のすべての環境の N Suite のウォレットで「MFA 設定済み」になっているかと、拒否がすべての鍵に掛かることを念押しする（ウォレットの設定は AWS からは見えない）
 - 終了コードは 0（適用後に MFA なしの経路が残らず、MFA ありで署名できる）か 1（それ以外・中止した）
 - 元に戻すときは、表示される `aws iam delete-user-policy --user-name <ユーザー名> --policy-name NsuiteRequireMfa` で外す
-- [Terraform のモジュール](terraform/README.md)で作った署名者（タグ `ManagedBy = nsuite-kms-mfa-terraform`）で `NsuiteRequireMfa` を付ける・更新する計画になったときは、判定の表示までは行い、何も変えずに止めて終了コード 1 で終わる。Terraform の `require_mfa = true` で `apply` してから実行し直すと、登録用ポリシーを外し、判定を確かめる。拒否が付いていても文面がこのツールの版と違うときは止まるので、モジュールの `ref` をそろえて `apply` する
+- [Terraform のモジュール](terraform/README.md)で作った署名者（タグ `ManagedBy = nsuite-kms-signer-terraform`）で `NsuiteRequireMfa` を付ける・更新する計画になったときは、判定の表示までは行い、何も変えずに止めて終了コード 1 で終わる。Terraform の `require_mfa = true` で `apply` してから実行し直すと、登録用ポリシーを外し、判定を確かめる。拒否が付いていても文面がこのツールの版と違うときは止まるので、モジュールの `ref` をそろえて `apply` する
 - IAM ユーザーのインラインポリシーは合計 2,048 文字（空白を除く）まで。`NsuiteRequireMfa` は約410文字。超えたときは上限と、いまのインラインポリシーを確かめるコマンドを表示する
 
 出力例（`--dry-run`）:
@@ -315,14 +315,14 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <�
 ## 開発
 
 ```bash
-python3 -m unittest discover -s kms-mfa
+python3 -m unittest discover -s kms-signer
 ```
 
 AWS には接続しない。
 
-- `test_nsuite_kms_mfa.py`: aws CLI の呼び出しを差し替えて、ツールの判定と表示を確かめる
-- `test_cli_contract.py`: 上のテストでツールが送った引数を、本物の aws CLI に通してパラメータ名と型を確かめる。aws CLI は接続の前に引数を検証するので、接続できない宛先に向けて呼ぶ。aws CLI が無ければ skip する（CI では `KMS_MFA_REQUIRE_AWS_CLI=1` を付けて失敗にする）
-- `test_terraform_contract.py`: [Terraform のモジュール](terraform/README.md)が書くポリシーの文面が、このツールと同じかを確かめる。terraform が無ければ skip する（CI では `KMS_MFA_REQUIRE_TERRAFORM=1` を付けて失敗にする）
+- `test_nsuite_kms_signer.py`: aws CLI の呼び出しを差し替えて、ツールの判定と表示を確かめる
+- `test_cli_contract.py`: 上のテストでツールが送った引数を、本物の aws CLI に通してパラメータ名と型を確かめる。aws CLI は接続の前に引数を検証するので、接続できない宛先に向けて呼ぶ。aws CLI が無ければ skip する（CI では `KMS_SIGNER_REQUIRE_AWS_CLI=1` を付けて失敗にする）
+- `test_terraform_contract.py`: [Terraform のモジュール](terraform/README.md)が書くポリシーの文面が、このツールと同じかを確かめる。terraform が無ければ skip する（CI では `KMS_SIGNER_REQUIRE_TERRAFORM=1` を付けて失敗にする）
 
 CI は CloudShell と同じ Python 3.9 と 3.13 で実行し、分岐のカバレッジが 90% を下回ったら失敗にする。
 
@@ -330,9 +330,9 @@ CI は CloudShell と同じ Python 3.9 と 3.13 で実行し、分岐のカバ�
 
 ```bash
 # 既存の鍵を使う（推奨。鍵は消さない）
-python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> --account-id <12桁> --key-arn <secp256k1 の署名用の鍵の ARN>
+python3 kms-signer/e2e_kms_signer.py --profile <検証用アカウントの profile> --account-id <12桁> --key-arn <secp256k1 の署名用の鍵の ARN>
 # 鍵を作って使う（終わったら7日後の削除を予約する）
-python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> --account-id <12桁> --region ap-northeast-1
+python3 kms-signer/e2e_kms_signer.py --profile <検証用アカウントの profile> --account-id <12桁> --region ap-northeast-1
 ```
 
 - 検証用アカウントの管理者権限で実行する。profile の接続先が `--account-id` と違えば中止する。**本番や顧客のアカウントでは実行しない**
@@ -345,10 +345,10 @@ python3 kms-mfa/e2e_kms_mfa.py --profile <検証用アカウントの profile> -
 
 ### リリース
 
-1. `nsuite_kms_mfa.py` の `VERSION` を上げる PR をマージする（公開済みの版は出し直せないので、ツールを変えたら必ず上げる）
-2. GitHub の Actions で、ワークフロー「リリース」（`.github/workflows/kms-mfa-release.yml`）を「Run workflow」から、ブランチ `main` を選んで実行する
-3. ワークフローがテストを通し、同じ版のタグがまだ無いことを確かめてから、`VERSION` からタグ `kms-mfa-v<VERSION>` を付けて Release を作り、`nsuite_kms_mfa.py` を添付する。最後に、添付したファイルを取得し直して SHA-256 が `main` のファイルと一致することを確かめる
+1. `nsuite_kms_signer.py` の `VERSION` を上げる PR をマージする（公開済みの版は出し直せないので、ツールを変えたら必ず上げる）
+2. GitHub の Actions で、ワークフロー「リリース」（`.github/workflows/kms-signer-release.yml`）を「Run workflow」から、ブランチ `main` を選んで実行する
+3. ワークフローがテストを通し、同じ版のタグがまだ無いことを確かめてから、`VERSION` からタグ `kms-signer-v<VERSION>` を付けて Release を作り、`nsuite_kms_signer.py` を添付する。最後に、添付したファイルを取得し直して SHA-256 が `main` のファイルと一致することを確かめる
 
-タグは [Terraform のモジュール](terraform/README.md)の参照（`?ref=kms-mfa-v<版>`）にも使われるので、モジュールを変えたときも `VERSION` を上げてリリースする。
+タグは [Terraform のモジュール](terraform/README.md)の参照（`?ref=kms-signer-v<版>`）にも使われるので、モジュールを変えたときも `VERSION` を上げてリリースする。
 
 タグは手で付けない（付けてもワークフローは動かない。付けた後に実行すると「既にある」で止まる）。リポジトリが非公開の間は、Release の添付ファイルもリポジトリに入れる人しか取得できない

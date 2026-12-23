@@ -32,8 +32,8 @@ run "署名者ごとにユーザーとKMSの許可を作る" {
 
   assert {
     # ManagedBy は利用者の tags より優先する（Python 版はこの値で Terraform 管理かを見分ける）
-    condition     = aws_iam_user.signer["tanaka-signer"].tags == tomap({ Team = "infra", ManagedBy = "nsuite-kms-mfa-terraform" })
-    error_message = "タグ ManagedBy = nsuite-kms-mfa-terraform が付かない"
+    condition     = aws_iam_user.signer["tanaka-signer"].tags == tomap({ Team = "infra", ManagedBy = "nsuite-kms-signer-terraform" })
+    error_message = "タグ ManagedBy = nsuite-kms-signer-terraform が付かない"
   }
 
   assert {
@@ -47,7 +47,7 @@ run "署名者ごとにユーザーとKMSの許可を作る" {
   }
 
   assert {
-    condition     = output.onboard_commands["tanaka-signer"] == "python3 nsuite_kms_mfa.py onboard --user tanaka-signer --key-arn arn:aws:kms:ap-northeast-1:123456789012:key/aaaaaaaa-0000-0000-0000-000000000000 --secret-file ~/nsuite-tanaka-signer-access-key.txt --dry-run"
+    condition     = output.onboard_commands["tanaka-signer"] == "python3 nsuite_kms_signer.py onboard --user tanaka-signer --key-arn arn:aws:kms:ap-northeast-1:123456789012:key/aaaaaaaa-0000-0000-0000-000000000000 --secret-file ~/nsuite-tanaka-signer-access-key.txt --dry-run"
     error_message = "onboard のコマンドが想定と違う"
   }
 }

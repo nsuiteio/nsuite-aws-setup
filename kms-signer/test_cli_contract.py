@@ -1,6 +1,6 @@
 """ツールが aws CLI に渡す引数の形を、本物の aws CLI で確かめる（AWS には接続しない）。
 
-test_nsuite_kms_mfa.py は aws CLI の応答を FakeAws に差し替えるため、送るパラメータ名や型が
+test_nsuite_kms_signer.py は aws CLI の応答を FakeAws に差し替えるため、送るパラメータ名や型が
 本物の API と合っているかは確かめていない。ここでは、そのテストを全件流して FakeAws に届いた
 呼び出しを集め、本物の aws CLI に渡す。aws CLI はネットワークに出る前にパラメータを検証するので、
 接続できない宛先（--endpoint-url）に向けて呼び、
@@ -8,7 +8,7 @@ test_nsuite_kms_mfa.py は aws CLI の応答を FakeAws に差し替えるため
   - 接続エラーまで進めば引数の形は正しい
 と判定する。値の意味（ポリシーの評価など）は確かめない。
 
-aws CLI が無い環境では skip する。CI では KMS_MFA_REQUIRE_AWS_CLI=1 を付けて、skip ではなく失敗にする。
+aws CLI が無い環境では skip する。CI では KMS_SIGNER_REQUIRE_AWS_CLI=1 を付けて、skip ではなく失敗にする。
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Dict, List, Optional, Tuple
 
-import nsuite_kms_mfa as tool
-import test_nsuite_kms_mfa as unit
+import nsuite_kms_signer as tool
+import test_nsuite_kms_signer as unit
 
 # 何も待ち受けていないポート。接続はすぐに拒否される
 UNREACHABLE_ENDPOINT = 'http://127.0.0.1:9'
@@ -55,7 +55,7 @@ def collect_calls() -> List[Call]:
 
     unit.FakeAws.call = recording  # type: ignore[method-assign]
     try:
-        # 結果は使わない（ユニットテストの成否は test_nsuite_kms_mfa.py 自身が報告する）。
+        # 結果は使わない（ユニットテストの成否は test_nsuite_kms_signer.py 自身が報告する）。
         # ツールが表示するメッセージは捨てる
         suite = unittest.defaultTestLoader.loadTestsFromModule(unit)
         with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
@@ -95,9 +95,9 @@ class AwsCliContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if shutil.which('aws') is None:
-            if os.environ.get('KMS_MFA_REQUIRE_AWS_CLI') == '1':
-                raise AssertionError('KMS_MFA_REQUIRE_AWS_CLI=1 なのに aws コマンドが無い')
-            raise unittest.SkipTest('aws コマンドが無いので skip（CI では KMS_MFA_REQUIRE_AWS_CLI=1 で失敗にする）')
+            if os.environ.get('KMS_SIGNER_REQUIRE_AWS_CLI') == '1':
+                raise AssertionError('KMS_SIGNER_REQUIRE_AWS_CLI=1 なのに aws コマンドが無い')
+            raise unittest.SkipTest('aws コマンドが無いので skip（CI では KMS_SIGNER_REQUIRE_AWS_CLI=1 で失敗にする）')
         cls.calls = collect_calls()
 
     def test_ツールが使う操作をすべて集めている(self) -> None:
