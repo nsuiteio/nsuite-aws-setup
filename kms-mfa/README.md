@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
 
    ```bash
-   TAG=kms-mfa-v2.2.0
+   TAG=kms-mfa-v2.3.0
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
@@ -27,7 +27,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 
 KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli)）で作っておく。このツールは鍵を作らない。kms-key の `create` が表示する鍵 ARN を、`--key-arn` にそのまま渡せる。
 
-鍵（`check`・`onboard`・`require-mfa`）は、次のどれでも指定できる。組み合わせても、繰り返して複数指定してもよい。
+鍵（`check`・`onboard`・`require-mfa`）は、次のどれでも指定できる。組み合わせても、繰り返して複数指定してもよい。どれも付けなければ、一覧から選ぶ（下記）。
 
 | オプション | 指定するもの |
 |---|---|
@@ -36,6 +36,21 @@ KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](htt
 | `--key-arn` | 鍵の ARN |
 
 アドレス・別名は、いまのリージョン（CloudShell なら開いているリージョン、それ以外は `--profile` の既定のリージョン）で探し、`鍵: <指定> → <ARN>` と表示してから ARN で使う。
+
+鍵を指定しなければ、いまのリージョンにある N Suite の鍵（別名がアドレスで、署名用の secp256k1 の有効な鍵）を新しい順に並べ、番号で選ばせる。複数はカンマ区切り（`1,3`）、空で中止。
+
+```
+このリージョンにある N Suite の鍵（署名用・有効なもの。新しい順）:
+  1) 0x8385AE71BC9aA60EbFA288C2128b41743e160817  作成: 2026-11-02
+     説明: A社テスト用
+     タグ: use_for=test
+     別名: sales-demo
+使う鍵の番号を入力してください（複数はカンマ区切り、空で中止）:
+```
+
+- 説明欄・タグ・ほかの別名は、あるものだけ出す。鍵を見分けやすいよう、鍵にタグを付けておくとよい（[kms-key](../kms-key/README.md) の `create --tag 用途:出金` か `add-tags`）
+- 同じアドレスの別名が複数の鍵にあれば、注意と ARN を出す
+- `--yes` のときと対話できないとき（AI のエージェントからの実行など）は選ばずに、候補を `--key-address` 付きで出して止める（終了コード 2）
 
 `--dry-run` の後には「次はこれを貼って実行してください」と、`--dry-run` を外した本実行のコマンドを、ARN・`--profile`・指定したオプションを埋めた形で表示する（`onboard` で `--secret-file` を付け忘れていれば、書き出し先を補う）。`onboard` の本実行の後には、署名者が MFA を登録した後に流す `check` のコマンドを表示する。
 
@@ -254,7 +269,7 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <�
 
 ## 実行に必要な権限
 
-鍵を `--key-address` で指定するときは `kms:ListAliases`、`--key-alias` で指定するときは `kms:DescribeKey` も要る。
+鍵を `--key-address` で指定するときは `kms:ListAliases`、`--key-alias` で指定するときは `kms:DescribeKey` も要る。鍵を一覧から選ぶときは `kms:ListAliases`・`kms:DescribeKey`、タグを出すのに `kms:ListResourceTags`（無ければタグは出さずに選べる）も要る。
 
 | コマンド | 権限 |
 |---|---|
