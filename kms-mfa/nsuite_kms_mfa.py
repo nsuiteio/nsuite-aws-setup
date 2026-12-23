@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '2.3.0'
+VERSION = '2.4.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -70,6 +70,7 @@ KEY_ARN_PATTERN = re.compile(r'^arn:aws[a-z-]*:kms:([a-z0-9-]+):(\d{12}):key/[A-
 # 鍵のアドレス。nsuite-kmscli は鍵の別名を alias/<アドレス>（EIP-55 の大文字小文字）にする
 ADDRESS_PATTERN = re.compile(r'^0x[0-9a-fA-F]{40}$')
 USER_ARN_PATTERN = re.compile(r'^arn:(aws[a-z-]*):iam::(\d{12}):user/')
+ACCOUNT_ID_PATTERN = re.compile(r'^\d{12}$')
 AWS_ERROR_PATTERN = re.compile(r'An error occurred \(([^)]+)\)')
 
 EXIT_OK = 0
@@ -399,6 +400,47 @@ def simulation_context(mfa_state: str, now: datetime) -> List[Dict[str, Any]]:
     return entries
 
 
+class Connection(NamedTuple):
+    """接続先の指定（--profile・--region・--account-id）。次に貼るコマンドにも引き継ぐ。"""
+
+    profile: Optional[str] = None
+    region: Optional[str] = None
+    account_id: Optional[str] = None
+
+    def words(self) -> List[str]:
+        words: List[str] = []
+        for option, value in (('--profile', self.profile), ('--region', self.region), ('--account-id', self.account_id)):
+            if value:
+                words += [option, value]
+        return words
+
+
+def connection_of(args: argparse.Namespace) -> Connection:
+    return Connection(getattr(args, 'profile', None), getattr(args, 'region', None), getattr(args, 'account_id', None))
+
+
+class RegionalAws:
+    """--region を、リージョンを指定しない呼び出し（アドレス・別名からの鍵の検索など）の既定にする。
+    鍵の ARN のリージョンを指定する呼び出しは、そのリージョンのまま。"""
+
+    def __init__(self, aws: Any, region: str) -> None:
+        self.aws = aws
+        self.region = region
+
+    def call(
+        self, service: str, operation: str, params: Optional[Dict[str, Any]] = None, region: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.aws.call(service, operation, params, region=region or self.region)
+
+
+def verify_account(aws: Any, expected: str) -> None:
+    actual = aws.call('sts', 'get-caller-identity')['Account']
+    if actual != expected:
+        raise UsageError(
+            f'接続先のアカウントは {actual} で、--account-id {expected} と違います。--profile を確かめてください（何も変えていません）'
+        )
+
+
 # ---------------------------------------------------------------- AWS の読み取り
 
 
@@ -592,9 +634,9 @@ def _shell_word(word: str) -> str:
     return shlex.quote(word)
 
 
-def tool_command(profile: Optional[str], command: str, *options: str) -> str:
-    """このツールのコマンド。--profile はサブコマンドの前に置く。"""
-    words = ['python3', 'nsuite_kms_mfa.py', *(['--profile', profile] if profile else []), command, *options]
+def tool_command(connection: Optional[Connection], command: str, *options: str) -> str:
+    """このツールのコマンド。接続先の指定（--profile など）はサブコマンドの前に置く。"""
+    words = ['python3', 'nsuite_kms_mfa.py', *(connection.words() if connection else []), command, *options]
     return ' '.join(_shell_word(word) for word in words)
 
 
@@ -606,8 +648,8 @@ def print_next(message: str, command: str) -> None:
     print(f'\n{message}:\n    {command}')
 
 
-def require_mfa_command(user_name: str, key_arns: Sequence[str], profile: Optional[str] = None) -> str:
-    return '    ' + tool_command(profile, 'require-mfa', '--user', user_name, *key_options(key_arns))
+def require_mfa_command(user_name: str, key_arns: Sequence[str], connection: Optional[Connection] = None) -> str:
+    return '    ' + tool_command(connection, 'require-mfa', '--user', user_name, *key_options(key_arns))
 
 
 def _decision_label(decision: Optional[str]) -> str:
@@ -663,7 +705,7 @@ def _unknown_keys_message(unknown_keys: Sequence[str]) -> str:
 
 def report_simulation(
     user_name: str, key_arn: str, decisions: Decisions, side: KeySide, unknown_keys: Sequence[str] = (),
-    profile: Optional[str] = None,
+    connection: Optional[Connection] = None,
 ) -> bool:
     """1つの鍵の IAM の判定を表示し、注意があれば True を返す。"""
     print_decision_table(key_arn, [('', decisions)])
@@ -671,7 +713,7 @@ def report_simulation(
     if 'kms:Sign' in without_mfa:
         print(
             '  ✗ MFA なしで署名できます。署名者が N Suite のウォレットで MFA を設定した後、require-mfa で MFA を必須に'
-            'してください\n' + require_mfa_command(user_name, [key_arn], profile)
+            'してください\n' + require_mfa_command(user_name, [key_arn], connection)
         )
     for action in without_mfa:
         if action != 'kms:Sign':
@@ -757,7 +799,7 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
     for key_arn in key_arns:
         print(f'\n鍵: {key_arn}')
         side = read_key_side(aws, key_arn, user_arn)
-        attention = report_simulation(args.user, key_arn, decisions, side, unknown_keys, args.profile) or attention
+        attention = report_simulation(args.user, key_arn, decisions, side, unknown_keys, connection_of(args)) or attention
         attention = print_key_side(side, decisions, key_arn) or attention
 
     print(
@@ -774,8 +816,8 @@ def run_check(aws: AwsCli, args: argparse.Namespace, now: datetime) -> int:
 
 def _key_not_found(name: str, hint: str = '') -> UsageError:
     return UsageError(
-        f'{name} の鍵が見つかりません。いまのリージョン（CloudShell なら開いているリージョン、それ以外は'
-        f' --profile の既定のリージョン）に鍵があるかを確かめてください{hint}'
+        f'{name} の鍵が見つかりません。いまのリージョン（--region、無ければ CloudShell なら開いているリージョン、'
+        f'それ以外は --profile の既定のリージョン）に鍵があるかを確かめてください{hint}'
     )
 
 
@@ -994,7 +1036,7 @@ def default_ask(prompt: str) -> Optional[str]:
 
 def default_confirm(message: str) -> bool:
     if not sys.stdin.isatty():
-        print('対話できないため中止しました。内容を確かめたうえで --yes を付けて実行してください。')
+        print('対話できないため中止しました。内容を確かめたうえで --yes を付けて実行してください。', file=sys.stderr)
         return False
     return input(f'{message} [y/N]: ').strip().lower() in ('y', 'yes')
 
@@ -1217,7 +1259,7 @@ def find_paths_without_mfa(
 
 
 def report_paths_without_mfa(
-    user_name: str, key_arns: Sequence[str], paths: List[str], unverified: List[str], profile: Optional[str] = None,
+    user_name: str, key_arns: Sequence[str], paths: List[str], unverified: List[str], connection: Optional[Connection] = None,
 ) -> bool:
     """MFA なしの経路が残るか、確かめきれなければ知らせて True を返す。"""
     if paths:
@@ -1227,7 +1269,7 @@ def report_paths_without_mfa(
         print(
             f'  {KMS_POLICY_NAME} は許可を足すだけなので、付けても署名に MFA は必須になりません。'
             '署名者が N Suite のウォレットで MFA を設定した後、require-mfa で MFA を必須にしてください:\n'
-            + require_mfa_command(user_name, key_arns, profile)
+            + require_mfa_command(user_name, key_arns, connection)
         )
     if unverified:
         print('\n! MFA なしの経路が残っていないかを確かめきれませんでした。発行のあと check で確かめてください:')
@@ -1262,7 +1304,7 @@ def onboard_command(args: argparse.Namespace, creates_key: bool) -> str:
         options += ['--registration-hours', f'{args.registration_hours:g}']
     if args.secret_file or creates_key:
         options += ['--secret-file', args.secret_file or f'~/nsuite-{args.user}-access-key.txt']
-    return tool_command(args.profile, 'onboard', *options)
+    return tool_command(connection_of(args), 'onboard', *options)
 
 
 def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: Callable[[str], bool]) -> int:
@@ -1297,7 +1339,7 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
     print('\n実行内容:' + ('（--dry-run のため変更しません）' if args.dry_run else ''))
     plan.show()
     # 確認のプロンプトより前に出す（発行しても MFA が必須にならないことを、適用する前に知らせる）
-    warned = report_paths_without_mfa(args.user, args.key_arn, paths, unverified, args.profile)
+    warned = report_paths_without_mfa(args.user, args.key_arn, paths, unverified, connection_of(args))
     if kms_added is not None and is_terraform_managed(user):
         print_terraform_managed(
             args.user,
@@ -1350,7 +1392,7 @@ def run_onboard(aws: AwsCli, args: argparse.Namespace, now: datetime, confirm: C
         notes = notes + ['MFA なしの経路が残っています（上の「!」）。この発行だけでは署名に MFA は必須になりません']
     print_handoff(args.user, shown_deadline, key, notes, args.secret_file)
     print_next('署名者が MFA を登録したら、次はこれを貼って確かめてください',
-               tool_command(args.profile, 'check', '--user', args.user, *key_options(args.key_arn)))
+               tool_command(connection_of(args), 'check', '--user', args.user, *key_options(args.key_arn)))
     return result
 
 
@@ -1371,7 +1413,7 @@ def run_allow_mfa_registration(aws: AwsCli, args: argparse.Namespace, now: datet
     print(('（--dry-run のため変更しません）' if args.dry_run else '') + f'\n  + {description}')
     if args.dry_run:
         print_next('次はこれを貼って実行してください（--dry-run を外したもの。確認のプロンプトが出ます）',
-                   tool_command(args.profile, 'allow-mfa-registration', '--user', args.user, '--hours', f'{args.hours:g}'))
+                   tool_command(connection_of(args), 'allow-mfa-registration', '--user', args.user, '--hours', f'{args.hours:g}'))
         return EXIT_OK
     if not args.yes and not confirm(f'AWS アカウント {identity["Account"]} に適用します。続けますか'):
         print('中止しました')
@@ -1459,12 +1501,12 @@ def print_limit_exceeded(user_name: str) -> None:
     )
 
 
-def print_require_done(user_name: str, key_arns: Sequence[str], profile: Optional[str] = None) -> None:
+def print_require_done(user_name: str, key_arns: Sequence[str], connection: Optional[Connection] = None) -> None:
     print(
         '\n元に戻すときは、次のコマンドで外します:\n'
         f'    aws iam delete-user-policy --user-name {user_name} --policy-name {REQUIRE_MFA_POLICY_NAME}\n'
         'IAM の反映には1分ほどかかることがあります。反映後に check で確かめてください:\n'
-        '    ' + tool_command(profile, 'check', '--user', user_name, *key_options(key_arns))
+        '    ' + tool_command(connection, 'check', '--user', user_name, *key_options(key_arns))
     )
 
 
@@ -1476,7 +1518,7 @@ def code_mfa_devices(devices: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [d for d in devices if ':u2f/' not in str(d.get('SerialNumber', ''))]
 
 
-def print_no_code_mfa_device(user_name: str, has_fido: bool, profile: Optional[str] = None) -> None:
+def print_no_code_mfa_device(user_name: str, has_fido: bool, connection: Optional[Connection] = None) -> None:
     if has_fido:
         print(
             f'{user_name} の MFA デバイスは FIDO セキュリティキーだけです。FIDO は N Suite のウォレットの MFA に使えず、'
@@ -1488,7 +1530,7 @@ def print_no_code_mfa_device(user_name: str, has_fido: bool, profile: Optional[s
     print(
         f'{user_name} には MFA デバイスがありません。このまま MFA を必須にすると署名できなくなるため、何も変更せずに止めました。\n'
         '次のコマンドで MFA の登録を許可し、署名者が N Suite のウォレットで MFA を設定してから、もう一度実行してください:\n'
-        '    ' + tool_command(profile, 'allow-mfa-registration', '--user', user_name, '--hours', '1')
+        '    ' + tool_command(connection, 'allow-mfa-registration', '--user', user_name, '--hours', '1')
     )
 
 
@@ -1502,7 +1544,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
         raise UsageError(f'IAM ユーザー {args.user} が見つかりません')
     devices = list_mfa_devices(aws, args.user)
     if not code_mfa_devices(devices):
-        print_no_code_mfa_device(args.user, bool(devices), args.profile)
+        print_no_code_mfa_device(args.user, bool(devices), connection_of(args))
         return EXIT_ATTENTION
     user_arn = user['Arn']
     current = get_inline_policy(aws, args.user, REQUIRE_MFA_POLICY_NAME)
@@ -1516,7 +1558,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
         print(
             '\n何も変更せずに止めました。require-mfa は拒否を足すだけなので、MFA ありの許可が無いまま適用すると、'
             '誰も署名できなくなります。先に onboard で MFA 条件付きの許可を付けてください:\n'
-            '    ' + tool_command(args.profile, 'onboard', '--user', args.user, *key_options(blocked), '--dry-run')
+            '    ' + tool_command(connection_of(args), 'onboard', '--user', args.user, *key_options(blocked), '--dry-run')
         )
         return EXIT_ATTENTION
     result = EXIT_ATTENTION if attention else EXIT_OK
@@ -1536,7 +1578,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
             print('変えるものはありません')
         else:
             print_next('次はこれを貼って実行してください（--dry-run を外したもの。確認のプロンプトが出ます）',
-                       tool_command(args.profile, 'require-mfa', '--user', args.user, *key_options(args.key_arn)))
+                       tool_command(connection_of(args), 'require-mfa', '--user', args.user, *key_options(args.key_arn)))
         return result
     if not args.yes and not confirm(require_confirm_message(identity['Account'])):
         print('中止しました')
@@ -1548,7 +1590,7 @@ def run_require_mfa(aws: AwsCli, args: argparse.Namespace, now: datetime, confir
             raise
         print_limit_exceeded(args.user)
         return EXIT_ERROR
-    print_require_done(args.user, args.key_arn, args.profile)
+    print_require_done(args.user, args.key_arn, connection_of(args))
     return result
 
 
@@ -1571,8 +1613,16 @@ MAIN_EPILOG = f'''\
 使う順番（既存の署名者を MFA 必須に）: allow-mfa-registration → 署名者が MFA を登録 → require-mfa → check
 各コマンドの使い方: {TOOL} <コマンド> --help
 
-CloudShell 以外で使うときは、--profile をコマンドの前に書く:
-  {TOOL} --profile <プロファイル名> check {USER_AND_KEY}
+AWS CloudShell では、コンソールのアカウントとリージョンでそのまま動く。
+手元の PC では、プロファイル・接続先のアカウント・リージョンを付ける（違うアカウントなら何も変えずに止まる）:
+  {TOOL} --profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 check {USER_AND_KEY}
+--profile・--region・--account-id は、コマンドの前にも後にも書ける。
+
+AI のエージェントに流させるとき:
+  - 変更を伴うコマンドは、まず --dry-run の結果を人に見せ、人が確かめてから --yes を付けて流す
+    （対話できないときは --yes が無いと中止し、鍵を指定しなければ一覧から選ばずに止まる）
+  - onboard の本実行（--dry-run を外したもの）は、書き出したシークレットのファイルをエージェントが読めるので、
+    読ませない手立てが無ければ人が流す
 
 {EXIT_CODES_HELP}
 '''
@@ -1637,10 +1687,38 @@ REQUIRE_HELP = (
 )
 
 
+def account_id(value: str) -> str:
+    if not ACCOUNT_ID_PATTERN.match(value):
+        raise argparse.ArgumentTypeError('12桁の数字で指定してください')
+    return value
+
+
+def add_connection_options(parser: argparse.ArgumentParser, suppress: bool) -> None:
+    """接続先の指定。コマンドの前にも後にも書けるよう、コマンド側は既定値を持たない（前に書いた値を消さない）。"""
+
+    def default(value: Any) -> Any:
+        return argparse.SUPPRESS if suppress else value
+
+    parser.add_argument('--profile', default=default(None), help='aws CLI のプロファイル（CloudShell では不要）')
+    parser.add_argument(
+        '--region', default=default(None),
+        help='アドレス・別名で鍵を探すリージョン（省略時は CloudShell のリージョン・プロファイルの既定）。ARN で指定した鍵は ARN のリージョン',
+    )
+    parser.add_argument(
+        '--account-id', type=account_id, default=default(None),
+        help='接続先のアカウント ID（12桁）。違えば何も変えずに止める。手元の PC では付ける',
+    )
+
+
+CONNECTION_PARENT = argparse.ArgumentParser(add_help=False)
+add_connection_options(CONNECTION_PARENT, suppress=True)
+
+
 def add_command(sub: Any, name: str, texts: Tuple[str, str]) -> argparse.ArgumentParser:
     summary, epilog = texts
     return sub.add_parser(
-        name, help=summary, description=summary, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter,
+        name, parents=[CONNECTION_PARENT], help=summary, description=summary, epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
 
@@ -1659,7 +1737,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument('--version', action='version', version=f'nsuite_kms_mfa.py {VERSION}')
-    parser.add_argument('--profile', help='aws CLI のプロファイル（CloudShell では不要。コマンドの前に書く）')
+    add_connection_options(parser, suppress=False)
     sub = parser.add_subparsers(dest='command', required=True)
 
     check = add_command(sub, 'check', CHECK_HELP)
@@ -1702,8 +1780,12 @@ def main(
 ) -> int:
     args = build_parser().parse_args(argv)
     client = aws or AwsCli(profile=args.profile)
+    if args.region:
+        client = RegionalAws(client, args.region)
     current = (now or (lambda: datetime.now(timezone.utc)))()
     try:
+        if args.account_id:
+            verify_account(client, args.account_id)
         if args.command in ('check', 'onboard', 'require-mfa'):
             if args.key_arn or args.key_address or args.key_alias:
                 resolved = resolve_key_arns(client, args.key_arn, args.key_address, args.key_alias)
