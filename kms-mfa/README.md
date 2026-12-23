@@ -48,7 +48,7 @@ KMS 鍵は先に [kms-key](../kms-key/README.md)（または [nsuite-kmscli](htt
 使う鍵の番号を入力してください（複数はカンマ区切り、空で中止）:
 ```
 
-- 説明欄・タグ・ほかの別名は、あるものだけ出す。鍵を見分けやすいよう、鍵を作ったら説明欄かタグを付けておくとよい（`aws kms update-key-description` / `aws kms tag-resource`）
+- 説明欄・タグ・ほかの別名は、あるものだけ出す。鍵を見分けやすいよう、鍵にタグを付けておくとよい（[kms-key](../kms-key/README.md) の `create --tag 用途:出金` か `add-tags`）
 - 同じアドレスの別名が複数の鍵にあれば、注意と ARN を出す
 - `--yes` のときと対話できないとき（AI のエージェントからの実行など）は選ばずに、候補を `--key-address` 付きで出して止める（終了コード 2）
 
