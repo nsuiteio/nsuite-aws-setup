@@ -28,7 +28,7 @@ locals {
       {
         Sid       = "NsuiteUseKeys"
         Effect    = "Allow"
-        Action    = ["kms:DescribeKey", "kms:GetPublicKey", "kms:Sign"]
+        Action    = ["kms:DescribeKey", "kms:GetPublicKey", "kms:ListKeyPolicies", "kms:Sign"]
         Resource  = local.key_arns
         Condition = local.mfa_condition
       },

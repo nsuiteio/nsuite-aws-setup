@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '3.0.0'
+VERSION = '3.0.1'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -48,9 +48,11 @@ MFA_MAX_AGE_SECONDS = 3600
 # 期限内はアクセスキーだけで MFA デバイスを追加できるので短いほど安全。他社に試用のアクセスキーを渡して
 # 先方の都合で登録してもらう場合に備えて、7日まで取れるようにする
 MAX_REGISTRATION_HOURS = 168
-# N Suite のウォレットが呼ぶ KMS の操作。N Suite のウォレット（nst-wallet の lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）で
-# 呼ぶ操作が変わったら、ここも合わせる
-NSUITE_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
+# N Suite のウォレットとモバイルアプリが鍵ごとに呼ぶ KMS の操作。N Suite のウォレット（nst-wallet の
+# lib/offscreen/kmsCandidateScan.ts と KmsOffscreenSigner.ts）・モバイルアプリ（nst-mobile-app の lib/KmsNCloudKey.ts）で
+# 呼ぶ操作が変わったら、ここも合わせる。ListKeyPolicies はモバイルアプリが「アドレスを取得」で DescribeKey と並べて呼び、
+# ListKeyPolicies だけが拒否されると取得全体が失敗する（両方拒否された鍵は一覧から外すだけ）
+NSUITE_KEY_ACTIONS = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:ListKeyPolicies', 'kms:Sign']
 # 鍵を限定できない一覧の操作。ListAliases は「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
 # （nst-wallet の lib/offscreen/kmsCandidateScan.ts。失敗しても画面は出るが、エイリアス名が出なくなる）
 NSUITE_LIST_ACTIONS = ['kms:ListAliases', 'kms:ListKeys']

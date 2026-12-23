@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 使う版（タグ `kms-signer-v<版>`）を [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から選んで取得する。CloudShell でも手元の PC でも同じ。
 
 ```bash
-TAG=kms-signer-v3.0.0
+TAG=kms-signer-v3.0.1
 rm -f nsuite_kms_signer.py   # 前に置いた版が残っていれば消す
 curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_signer.py"
 python3 nsuite_kms_signer.py --version
@@ -208,9 +208,11 @@ rm ~/nsuite-<ユーザー名>-access-key.txt
 | 作るもの | 内容 |
 |---|---|
 | IAM ユーザー | `--path /部署/` でパス付きにできる |
-| インラインポリシー `NsuiteKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
+| インラインポリシー `NsuiteKmsSign` | `kms:ListKeys`・`kms:ListAliases`・`kms:DescribeKey`・`kms:GetPublicKey`・`kms:ListKeyPolicies`・`kms:Sign` を、MFA の条件（`aws:MultiFactorAuthPresent=true`、`aws:MultiFactorAuthAge<=3600`）付きで許可する。既にある鍵の許可は消さずに、指定した鍵を足す（鍵を外すのは手で行う） |
 | インラインポリシー `NsuiteMfaRegistration` | MFA 登録用。期限は今から `--registration-hours` 時間後（UTC に換算して書く）。パス付きのユーザーにも一致するように、ユーザーの ARN をそのまま書く。MFA デバイスが既にあるユーザーには付けない |
 | アクセスキー | ユーザーにアクセスキーが1本も無いときだけ作る。シークレットは画面に出さず、`--secret-file` のファイルにだけ書き出す（下の「シークレットの書き出し」）。既にあるアクセスキーのシークレットは AWS から取り出せないので、本人に渡したものが分からなければ `aws iam delete-access-key` で削除してから実行し直す |
+
+`kms:ListKeyPolicies` は N Suite のモバイルアプリが「アドレスを取得」で呼ぶ（無いとアドレスを取得できない）。`kms-signer-v3.0.0` までの版で `onboard` した署名者は、この版で同じ鍵を指定して `onboard` を実行し直すと、`NsuiteKmsSign` に足される。Terraform のモジュールで作った署名者は、`ref` をこの版に上げて `apply` する。
 
 最後に、署名者に渡す内容（アクセスキー ID とシークレットの書き出し先、MFA の登録期限、N Suite のウォレットでの登録手順、別の PC で使う手順）を表示する。**アクセスキーはメールやチャットに貼らず、別の経路で渡す。**
 
