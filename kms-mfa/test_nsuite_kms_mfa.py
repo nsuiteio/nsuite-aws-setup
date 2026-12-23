@@ -1690,6 +1690,228 @@ class VersionTest(unittest.TestCase):
         self.assertRegex(tool.VERSION, r'^\d+\.\d+\.\d+$')
 
 
+ADDRESS = '0x8385AE71BC9aA60EbFA288C2128b41743e160817'
+
+
+def key_lookup(aliases: Optional[List[Dict[str, str]]] = None) -> Dict[Tuple[str, str], Response]:
+    """アドレス・別名から鍵を引く応答。nsuite-kmscli は鍵の別名をアドレス（EIP-55 の大文字小文字）にする。"""
+    listed = aliases if aliases is not None else [
+        {'AliasName': 'alias/aws/s3', 'TargetKeyId': 'aws-managed'},
+        {'AliasName': f'alias/{ADDRESS}', 'TargetKeyId': KEY_ID},
+    ]
+
+    def describe(params: Dict[str, Any]) -> Dict[str, Any]:
+        key_id = params['KeyId']
+        known = {KEY_ARN, KEY_ID} | {a['AliasName'] for a in listed if a['TargetKeyId'] == KEY_ID}
+        if key_id not in known:
+            raise tool.AwsError('NotFoundException', f'{key_id} not found')
+        return {'KeyMetadata': {'Arn': KEY_ARN, 'KeyUsage': 'SIGN_VERIFY', 'KeySpec': 'ECC_SECG_P256K1', 'KeyState': 'Enabled'}}
+
+    return {('kms', 'list-aliases'): {'Aliases': listed}, ('kms', 'describe-key'): describe}
+
+
+class KeySelectorTest(unittest.TestCase):
+    """鍵は ARN のほか、アドレス（nsuite-kmscli が表示する 0x…）や別名でも指定できる（ARN を探しに行かなくてよい）。"""
+
+    def run_main(self, aws: FakeAws, argv: List[str]) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True)
+        return code, out.getvalue()
+
+    def check_aws(self, aliases: Optional[List[Dict[str, str]]] = None) -> FakeAws:
+        return FakeAws({**check_responses('implicitDeny', 'allowed'), **key_lookup(aliases)})
+
+    def simulated_keys(self, aws: FakeAws) -> List[str]:
+        return aws.params_of('iam', 'simulate-principal-policy')['ResourceArns']
+
+    def test_アドレスで指定すると別名から鍵を引いてARNで確かめる(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER, '--key-address', ADDRESS])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.simulated_keys(aws), [KEY_ARN])
+        self.assertIn(f'{ADDRESS} → {KEY_ARN}', out)
+
+    def test_アドレスの大文字小文字は問わない(self) -> None:
+        for given in (ADDRESS.lower(), ADDRESS.upper().replace('0X', '0x')):
+            with self.subTest(given=given):
+                aws = self.check_aws()
+                code, _ = self.run_main(aws, ['check', '--user', USER, '--key-address', given])
+                self.assertEqual(code, 0)
+                self.assertEqual(self.simulated_keys(aws), [KEY_ARN])
+
+    def test_別名はalias接頭辞の有無を問わない(self) -> None:
+        for given in (f'alias/{ADDRESS}', ADDRESS):
+            with self.subTest(given=given):
+                aws = self.check_aws()
+                code, out = self.run_main(aws, ['check', '--user', USER, '--key-alias', given])
+                self.assertEqual(code, 0)
+                self.assertEqual(self.simulated_keys(aws), [KEY_ARN])
+                self.assertIn(f'→ {KEY_ARN}', out)
+
+    def test_ARNとアドレスで同じ鍵を指したら1つにまとめる(self) -> None:
+        aws = self.check_aws()
+        code, _ = self.run_main(aws, ['check', '--user', USER, '--key-arn', KEY_ARN, '--key-address', ADDRESS])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.simulated_keys(aws), [KEY_ARN])
+
+    def test_アドレスの形が違えばAWSを呼ばずに止める(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER, '--key-address', '0x1234'])
+        self.assertEqual(code, 2)
+        self.assertEqual(aws.calls, [])
+        self.assertIn('0x で始まる40桁', out)
+
+    def test_アドレスの鍵が見つからなければリージョンも含めて知らせる(self) -> None:
+        aws = self.check_aws([{'AliasName': 'alias/other', 'TargetKeyId': KEY_ID}])
+        code, out = self.run_main(aws, ['check', '--user', USER, '--key-address', ADDRESS])
+        self.assertEqual(code, 2)
+        self.assertIn(f'alias/{ADDRESS}', out)
+        self.assertIn('リージョン', out)
+
+    def test_別名の鍵が見つからなければ止める(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER, '--key-alias', 'missing'])
+        self.assertEqual(code, 2)
+        self.assertIn('alias/missing', out)
+
+    def test_大文字小文字だけ違う別名が複数あれば決められないので止める(self) -> None:
+        aws = self.check_aws([
+            {'AliasName': f'alias/{ADDRESS}', 'TargetKeyId': KEY_ID},
+            {'AliasName': f'alias/{ADDRESS.lower()}', 'TargetKeyId': 'other-key'},
+        ])
+        code, out = self.run_main(aws, ['check', '--user', USER, '--key-address', ADDRESS.lower()])
+        self.assertEqual(code, 2)
+        self.assertIn('複数', out)
+
+    def test_鍵の指定が1つも無ければ止める(self) -> None:
+        aws = self.check_aws()
+        for command in (['check'], ['onboard', '--dry-run'], ['require-mfa', '--dry-run']):
+            with self.subTest(command=command):
+                code, out = self.run_main(aws, [*command, '--user', USER])
+                self.assertEqual(code, 2)
+                self.assertIn('--key-address', out)
+
+    def test_onboardでもアドレスで指定できポリシーにはARNを書く(self) -> None:
+        aws = FakeAws({**onboard_responses(), **key_lookup()})
+        code, _ = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret_file_args(self), '--yes'])
+        self.assertEqual(code, 0)
+        policies = {p['PolicyName']: json.loads(p['PolicyDocument']) for s, o, p, _ in aws.calls if o == 'put-user-policy'}
+        self.assertEqual(policies['NsuiteKmsSign'], tool.build_kms_policy([KEY_ARN]))
+
+    def test_require_mfaでもアドレスで指定できる(self) -> None:
+        aws = FakeAws({**require_responses(), **key_lookup()})
+        code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-address', ADDRESS, '--dry-run'])
+        self.assertIn(code, (0, 1))
+        self.assertIn(f'鍵: {KEY_ARN}', out)
+
+
+class NextCommandTest(unittest.TestCase):
+    """「次はこれを貼ってください」: 次に流すコマンドを、ARN などを埋めた形でそのまま出す。"""
+
+    MARK = '次はこれを貼って'
+
+    def run_main(self, aws: FakeAws, argv: List[str]) -> Tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True)
+        return code, out.getvalue()
+
+    def next_command(self, out: str) -> str:
+        """目印の次の行（貼るコマンド）。"""
+        lines = out[out.index(self.MARK):].splitlines()
+        return lines[1].strip()
+
+    def test_onboardのdry_runの後に本実行のコマンドを出す(self) -> None:
+        secret = secret_file_args(self)
+        aws = FakeAws({**onboard_responses(), **key_lookup()})
+        _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret, '--dry-run'])
+        self.assertEqual(
+            self.next_command(out),
+            f'python3 nsuite_kms_mfa.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}',
+        )
+
+    def test_profileとpathと期限も引き継ぐ(self) -> None:
+        secret = secret_file_args(self)
+        aws = FakeAws(onboard_responses())
+        _, out = self.run_main(aws, [
+            '--profile', 'admin', 'onboard', '--user', USER, '--key-arn', KEY_ARN, '--path', '/sales/',
+            '--registration-hours', '168', *secret, '--dry-run',
+        ])
+        self.assertEqual(
+            self.next_command(out),
+            f'python3 nsuite_kms_mfa.py --profile admin onboard --user {USER} --key-arn {KEY_ARN} --path /sales/ '
+            f'--registration-hours 168 --secret-file {secret[1]}',
+        )
+
+    def test_secret_fileが無ければ書き出し先を補って出す(self) -> None:
+        aws = FakeAws(onboard_responses())
+        code, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--dry-run'])
+        self.assertEqual(code, 1)
+        self.assertIn(f'--secret-file ~/nsuite-{USER}-access-key.txt', self.next_command(out))
+
+    def test_空白を含む値はそのまま貼れるように引用する(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        secret = os.path.join(folder.name, 'my keys', 'access-key.txt')
+        os.makedirs(os.path.dirname(secret))
+        aws = FakeAws(onboard_responses())
+        _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--secret-file', secret, '--dry-run'])
+        self.assertIn(f"--secret-file '{secret}'", self.next_command(out))
+
+    def test_onboardの本実行の後に登録後のcheckのコマンドを出す(self) -> None:
+        aws = FakeAws({**onboard_responses(), **key_lookup()})
+        _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret_file_args(self), '--yes'])
+        self.assertEqual(self.next_command(out), f'python3 nsuite_kms_mfa.py check --user {USER} --key-arn {KEY_ARN}')
+        self.assertIn('MFA を登録したら', out)
+
+    def test_変えるものが無ければ本実行のコマンドは出さない(self) -> None:
+        existing = {
+            'NsuiteKmsSign': tool.build_kms_policy([KEY_ARN]),
+            'NsuiteMfaRegistration': tool.build_registration_policy(USER_ARN, '2026-10-27T07:00:00Z'),
+        }
+        aws = FakeAws(onboard_responses({
+            ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
+            ('iam', 'get-user-policy'): lambda p: {'PolicyDocument': existing[p['PolicyName']]},
+            ('iam', 'list-access-keys'): {'AccessKeyMetadata': [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}]},
+        }))
+        _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', KEY_ARN, '--dry-run'])
+        self.assertNotIn(self.MARK, out)
+
+    def test_Terraform管理で止めたら本実行のコマンドは出さない(self) -> None:
+        other = f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:key/0000aaaa-12ab-34cd-56ef-1234567890ab'
+        aws = FakeAws(onboard_responses({
+            ('iam', 'get-user'): tagged_user(),
+            ('iam', 'get-user-policy'): inline_policies({'NsuiteKmsSign': tool.build_kms_policy([KEY_ARN])}),
+        }))
+        _, out = self.run_main(aws, ['onboard', '--user', USER, '--key-arn', other, *secret_file_args(self), '--dry-run'])
+        self.assertNotIn(self.MARK, out)
+
+    def test_require_mfaのdry_runの後に本実行のコマンドを出す(self) -> None:
+        aws = FakeAws({**require_responses(), **key_lookup()})
+        _, out = self.run_main(aws, ['--profile', 'admin', 'require-mfa', '--user', USER, '--key-address', ADDRESS, '--dry-run'])
+        self.assertEqual(
+            self.next_command(out),
+            f'python3 nsuite_kms_mfa.py --profile admin require-mfa --user {USER} --key-arn {KEY_ARN}',
+        )
+
+    def test_allow_mfa_registrationのdry_runの後に本実行のコマンドを出す(self) -> None:
+        aws = FakeAws({
+            ('sts', 'get-caller-identity'): {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:user/admin'},
+            ('iam', 'get-user'): {'User': {'UserName': USER, 'Arn': USER_ARN, 'Path': '/'}},
+            ('iam', 'list-mfa-devices'): {'MFADevices': []},
+        })
+        _, out = self.run_main(aws, ['allow-mfa-registration', '--user', USER, '--hours', '168', '--dry-run'])
+        self.assertEqual(
+            self.next_command(out), f'python3 nsuite_kms_mfa.py allow-mfa-registration --user {USER} --hours 168',
+        )
+
+    def test_既に表示している案内のコマンドにもprofileを付ける(self) -> None:
+        aws = FakeAws(require_responses({('iam', 'list-mfa-devices'): {'MFADevices': []}}))
+        _, out = self.run_main(aws, ['--profile', 'admin', 'require-mfa', '--user', USER, '--key-arn', KEY_ARN, '--dry-run'])
+        self.assertIn(f'python3 nsuite_kms_mfa.py --profile admin allow-mfa-registration --user {USER} --hours 1', out)
+
+
 class HelpTest(unittest.TestCase):
     """--help だけで使えるようにする（顧客は1ファイルだけを置くので、AI のエージェントもコードでなくヘルプを読む）。"""
 
@@ -1734,7 +1956,7 @@ class HelpTest(unittest.TestCase):
     def test_ヘルプの改行を崩さない(self) -> None:
         # 例のコマンドが折り返されると、そのまま貼って実行できない
         out = self.help_of('onboard')
-        self.assertIn('python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN>', out)
+        self.assertIn('python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…>', out)
 
 
 class AwsCliMissingTest(unittest.TestCase):

@@ -436,5 +436,23 @@ class HelperTest(unittest.TestCase):
             self.assertIsNone(e2e.read_secret_file(path))
 
 
+    def test_region_env_は抜けたら元に戻す(self) -> None:
+        previous = os.environ.get('AWS_REGION')
+        try:
+            os.environ['AWS_REGION'] = 'us-east-1'
+            with e2e.region_env('ap-northeast-1'):
+                self.assertEqual(os.environ['AWS_REGION'], 'ap-northeast-1')
+            self.assertEqual(os.environ['AWS_REGION'], 'us-east-1')
+            os.environ.pop('AWS_REGION')
+            with e2e.region_env('ap-northeast-1'):
+                pass
+            self.assertNotIn('AWS_REGION', os.environ)
+        finally:
+            if previous is None:
+                os.environ.pop('AWS_REGION', None)
+            else:
+                os.environ['AWS_REGION'] = previous
+
+
 if __name__ == '__main__':
     unittest.main()

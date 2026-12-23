@@ -15,7 +15,7 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 2. [Releases](https://github.com/nsuiteio/nsuite-aws-setup/releases) から使う版（タグ `kms-mfa-v<版>`）を選び、取得する
 
    ```bash
-   TAG=kms-mfa-v2.1.1
+   TAG=kms-mfa-v2.2.0
    curl -fsSLO "https://github.com/nsuiteio/nsuite-aws-setup/releases/download/$TAG/nsuite_kms_mfa.py"
    ```
 
@@ -26,6 +26,18 @@ N Suite のウォレットは、MFA を設定した鍵ではアクセスキー�
 ## 使う流れ
 
 KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で作っておく。このツールは鍵を作らない。
+
+鍵（`check`・`onboard`・`require-mfa`）は、次のどれでも指定できる。組み合わせても、繰り返して複数指定してもよい。
+
+| オプション | 指定するもの |
+|---|---|
+| `--key-address` | 鍵のアドレス（`nsuite-kmscli new` が表示する `0x…`）。nsuite-kmscli が鍵に付ける別名 `alias/<アドレス>` から鍵を探す（大文字小文字は問わない） |
+| `--key-alias` | 鍵の別名（`alias/` は省略できる） |
+| `--key-arn` | 鍵の ARN |
+
+アドレス・別名は、いまのリージョン（CloudShell なら開いているリージョン、それ以外は `--profile` の既定のリージョン）で探し、`鍵: <指定> → <ARN>` と表示してから ARN で使う。
+
+`--dry-run` の後には「次はこれを貼って実行してください」と、`--dry-run` を外した本実行のコマンドを、ARN・`--profile`・指定したオプションを埋めた形で表示する（`onboard` で `--secret-file` を付け忘れていれば、書き出し先を補う）。`onboard` の本実行の後には、署名者が MFA を登録した後に流す `check` のコマンドを表示する。
 
 ### A. 新しく署名者を発行する
 
@@ -86,10 +98,10 @@ KMS 鍵は先に [nsuite-kmscli](https://github.com/nsuiteio/nsuite-kmscli) で�
 ### `check`: MFA が効いているか確かめる（読み取り専用）
 
 ```bash
-python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-arn <KMS 鍵の ARN>
+python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-address <鍵のアドレス 0x…>
 ```
 
-- 判定するのは `--key-arn` で指定した鍵だけ（複数指定できる）。N Suite のウォレットは使えるすべての鍵で MFA なしの署名を試して警告するので、ウォレットで使う鍵はすべて指定する。`require-mfa` の後は拒否がすべての鍵に掛かるため、指定した鍵の結果がほかの鍵にも当てはまる
+- 判定するのは指定した鍵だけ（複数指定できる）。N Suite のウォレットは使えるすべての鍵で MFA なしの署名を試して警告するので、ウォレットで使う鍵はすべて指定する。`require-mfa` の後は拒否がすべての鍵に掛かるため、指定した鍵の結果がほかの鍵にも当てはまる
 - IAM のポリシーシミュレーター（`simulate-principal-policy`）で、次の3つの状態の判定を並べて表示する
   - **長期キー**: MFA のコンテキストキー自体を渡さない（長期のアクセスキーで呼んだときと同じ）
   - **ＭＦＡなし**（MFA なしのセッション）: `aws:MultiFactorAuthPresent=false`（MFA なしで `GetSessionToken` した一時認証情報と同じ）
@@ -124,7 +136,7 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 | オプション | 内容 |
 |---|---|
 | `--user` | 署名者の IAM ユーザー名（必須） |
-| `--key-arn` | 署名に使ってよい KMS 鍵の ARN（必須。複数指定できる） |
+| `--key-address`・`--key-alias`・`--key-arn` | 署名に使ってよい鍵（どれか1つ以上。複数指定できる。「使う流れ」の表） |
 | `--secret-file` | 新しいアクセスキーのシークレットを書き出すファイル（アクセスキーを作るときは必須。下の「シークレットの書き出し」） |
 | `--registration-hours` | 署名者が MFA を登録できる期限。今から何時間か（既定 1、最長 168 = 7日）。他社にテスト用のアクセスキーを渡すときなど、すぐ登録できない場合に延ばす。決め方は「使う流れ」の A |
 | `--path` | 新しく作る IAM ユーザーのパス（例: `/sales/`） |
@@ -133,11 +145,11 @@ python3 nsuite_kms_mfa.py check --user <署名者の IAM ユーザー名> --key-
 
 ```bash
 # 先に作るものを確かめる
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 1
 # 他社に渡して7日以内に登録してもらう場合
-python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-arn <KMS 鍵の ARN> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 168
+python3 nsuite_kms_mfa.py onboard --user <ユーザー名> --key-address <鍵のアドレス 0x…> --secret-file ~/nsuite-<ユーザー名>-access-key.txt --registration-hours 168
 # 本人に渡したら消す（CloudShell のホームは、消すまで残り続ける）
 rm ~/nsuite-<ユーザー名>-access-key.txt
 ```
@@ -179,9 +191,9 @@ python3 nsuite_kms_mfa.py allow-mfa-registration --user <ユーザー名> --hour
 
 ```bash
 # 先に、いまと適用後の判定を確かめる
-python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS 鍵の ARN> --dry-run
+python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…> --dry-run
 # 実行する（確認のプロンプトが出る。省略するなら --yes）
-python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS 鍵の ARN>
+python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-address <鍵のアドレス 0x…>
 ```
 
 署名者に、インラインポリシー `NsuiteRequireMfa` を付ける。MFA が無いとき（長期キー・MFA なしのセッション）と、MFA から1時間を超えたときに、**すべての鍵**の `kms:Sign`・`kms:CreateGrant`・`kms:PutKeyPolicy` を拒否する。文面は固定で、手作業で切り替えるときに IAM コンソールで貼る JSON と同じ（テストで一致を確かめている）。
@@ -214,7 +226,7 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 - **拒否はすべての鍵に掛かる**（ほかのアカウントの鍵も含む）。鍵で絞ると、指定していない鍵が MFA なしで使えるまま残り、N Suite のウォレットは「MFA なしで署名できます」と警告し続ける。そのため、同じ IAM ユーザーで次も MFA なしではできなくなる
   - N Suite のウォレット以外の KMS 署名（N Suite モバイルアプリを含む）。先に IAM ユーザーを分ける
   - KMS のグラント作成・キーポリシー変更（暗号化した EBS ボリュームの作成など、AWS のサービスが本人に代わって `CreateGrant` を呼ぶ操作を含む）
-- `--key-arn` はポリシーの中身には使わない。いまと適用後の判定を表示する鍵と、「適用すると MFA ありでも署名できなくなる」ときに止める確認の対象を指定する
+- 指定した鍵はポリシーの中身には使わない。いまと適用後の判定を表示する鍵と、「適用すると MFA ありでも署名できなくなる」ときに止める確認の対象を指定する
 - **6桁のコードを出せる MFA デバイス（仮想 MFA など）が1台も無ければ、何も変えずに止める**（`allow-mfa-registration` を案内する）。FIDO セキュリティキーは N Suite のウォレットの MFA に使えないので数えない
 - 適用する前に、いまと適用後の判定を並べて表示する。適用後の判定は、付けるポリシーをポリシーシミュレーターに追加で渡して求める（IAM の反映を待たない。`--dry-run` でも出る）
 - 適用後に MFA ありでも署名できない鍵があれば、何も変えずに止める（拒否を足すだけなので、誰も署名できなくなる）。`onboard` で MFA 条件付きの許可を付けるよう案内する。MFA ありの許可がキーポリシーやグラントにしか無い署名者には適用する
@@ -241,6 +253,8 @@ python3 nsuite_kms_mfa.py require-mfa --user <ユーザー名> --key-arn <KMS �
 ```
 
 ## 実行に必要な権限
+
+鍵を `--key-address` で指定するときは `kms:ListAliases`、`--key-alias` で指定するときは `kms:DescribeKey` も要る。
 
 | コマンド | 権限 |
 |---|---|

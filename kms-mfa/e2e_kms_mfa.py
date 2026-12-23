@@ -40,9 +40,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import nsuite_kms_mfa as tool
 
@@ -134,6 +134,20 @@ def run_tool(argv: List[str], aws: Optional[tool.AwsCli] = None) -> Tuple[int, s
     with redirect_stdout(out), redirect_stderr(out):
         code = tool.main(argv, aws=aws, confirm=lambda _: False)
     return code, out.getvalue()
+
+
+@contextmanager
+def region_env(region: str) -> Iterator[None]:
+    """aws CLI の既定のリージョンを一時的に変える（--key-alias・--key-address はこのリージョンで鍵を引く）。"""
+    previous = os.environ.get('AWS_REGION')
+    os.environ['AWS_REGION'] = region
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop('AWS_REGION', None)
+        else:
+            os.environ['AWS_REGION'] = previous
 
 
 def wait_until(condition: Callable[[], bool], timeout: int = 60, interval: int = 5,
@@ -387,6 +401,12 @@ class E2E:
         code, out = self.check(user)
         self.report.judge('A check（登録用ポリシーを外した後）', code, out, truth, tool.EXIT_OK,
                           {'長期キー': DENIED, 'MFA なしのセッション': DENIED, 'MFA あり': ALLOWED})
+
+        # 鍵を別名で指定しても、ARN で指定したときと同じ判定になる（別名は鍵のリージョンで引く。CloudShell と同じ）
+        with region_env(self.admin.region):
+            alias_code, alias_out = run_tool(['--profile', self.admin.profile, 'check', '--user', user, '--key-alias', self.alias])
+        self.report.add('A check（--key-alias で指定）', alias_code == code and f'→ {self.key_arn}' in alias_out,
+                        f'終了コード {alias_code}（ARN 指定は {code}）。{self.alias} を {self.key_arn} に直せたか')
 
     # ---- B〜F: MFA なしの経路が残る設定
 

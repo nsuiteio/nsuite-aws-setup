@@ -109,7 +109,7 @@ class AwsCliContractTest(unittest.TestCase):
             'iam get-user-policy', 'iam put-user-policy', 'iam delete-user-policy',
             'iam list-mfa-devices', 'iam list-access-keys', 'iam create-access-key',
             'iam simulate-principal-policy',
-            'kms describe-key', 'kms get-key-policy', 'kms list-grants',
+            'kms describe-key', 'kms get-key-policy', 'kms list-grants', 'kms list-aliases',
         })
 
     def test_aws_CLIのパラメータ検証を通る(self) -> None:
