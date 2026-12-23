@@ -860,6 +860,60 @@ class AddTagsTest(unittest.TestCase):
         self.assertEqual(aws.calls, [])
 
 
+class HelpTest(unittest.TestCase):
+    """--help だけで使えるようにする（顧客は1ファイルだけを置くので、AI のエージェントもコードでなくヘルプを読む）。"""
+
+    def help_of(self, *argv: str) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            tool.main([*argv, '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        return out.getvalue()
+
+    def test_全体のヘルプに使う順番と終了コードと手元での使い方を書く(self) -> None:
+        out = self.help_of()
+        for expected in [
+            '0 = 問題なし', '1 = 注意あり', '2 = 引数の誤り',
+            'create', 'nsuite_kms_mfa.py onboard',
+            '--profile <プロファイル名> --account-id <12桁>',
+        ]:
+            self.assertIn(expected, out)
+
+    def test_AIのエージェント向けの流れを書く(self) -> None:
+        out = self.help_of()
+        for expected in ['AI', '--json', '--dry-run', '--yes', 'やり直さない']:
+            self.assertIn(expected, out)
+
+    def test_サブコマンドのヘルプに説明と例と終了コードを書く(self) -> None:
+        for command in ['create', 'set-alias', 'list', 'show-address', 'add-tags']:
+            with self.subTest(command=command):
+                out = self.help_of(command)
+                self.assertIn(f'python3 nsuite_kms_key.py {command}', out)
+                self.assertIn('終了コード', out)
+
+    def test_読み取り専用のコマンドはそう書く(self) -> None:
+        for command in ['list', 'show-address']:
+            with self.subTest(command=command):
+                self.assertIn('読み取り専用', self.help_of(command))
+
+    def test_変更を伴うコマンドはdry_runから始める例を書く(self) -> None:
+        for command in ['create', 'set-alias']:
+            with self.subTest(command=command):
+                out = self.help_of(command)
+                self.assertIn('まず --dry-run', out)
+
+    def test_createは料金とやり直さないことを書く(self) -> None:
+        out = self.help_of('create')
+        self.assertIn('料金', out)
+        self.assertIn('set-alias', out)
+        self.assertIn('やり直さない', out)
+
+    def test_ヘルプの改行を崩さない(self) -> None:
+        # 例のコマンドが折り返されると、そのまま貼って実行できない
+        out = self.help_of('set-alias')
+        self.assertIn('python3 nsuite_kms_key.py set-alias --key-id <鍵 ID または鍵 ARN> --dry-run', out)
+
+
 class VersionTest(unittest.TestCase):
     def test_版を表示する(self) -> None:
         stdout = io.StringIO()

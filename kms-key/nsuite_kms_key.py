@@ -22,7 +22,7 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 VERSION = '1.0.0'
 TOOL_NAME = 'nsuite_kms_key.py'
@@ -660,6 +660,104 @@ COMMANDS: Dict[str, Callable[[Context], int]] = {
 
 # ---------------------------------------------------------------- 引数と入口
 
+# --help だけで使えるようにする。顧客は Release のファイル1つだけを置くので、人も AI のエージェントもコードでなくヘルプを読む
+EXIT_CODES_HELP = (
+    '終了コード: 0 = 問題なし / 1 = 注意あり・中止した / 2 = 引数の誤り・AWS の呼び出しの失敗（何も変えていない）。'
+    '1 と 2 のときは、表示された ! やエラーの内容を読んで対処する'
+)
+TOOL = f'python3 {TOOL_NAME}'
+KEY_ID_ARG = '--key-id <鍵 ID または鍵 ARN>'
+
+MAIN_EPILOG = f'''\
+使う順番: create で鍵を作る → 表示された鍵 ARN で署名者を発行する（python3 nsuite_kms_mfa.py onboard）
+          → 表示されたアドレスを N Suite のウォレットに登録する
+各コマンドの使い方: {TOOL} <コマンド> --help
+
+AWS CloudShell では、コンソールのリージョンでそのまま動く。
+手元の PC では、プロファイルと接続先のアカウントを付ける（違うアカウントなら何も変えずに止まる）:
+  {TOOL} --profile <プロファイル名> --account-id <12桁> --region ap-northeast-1 create --dry-run
+
+AI のエージェントに流させるとき:
+  1. --json create --dry-run で、アカウント・リージョン・タグを人に見せる
+  2. 人が確かめたら --json create --yes を流す（対話できないときは --yes が無いと中止する）
+  3. create は失敗しても自動でやり直さない（やり直すたびに鍵が1本増える）。JSON の recoverCommand を流す
+  このツールが出すのは公開鍵・アドレス・鍵 ID だけで、秘密の情報は出ない
+
+{EXIT_CODES_HELP}
+'''
+
+CREATE_HELP = (
+    '鍵（ECC_SECG_P256K1・SIGN_VERIFY）を作り、アドレスの別名を付ける',
+    f'''\
+例（まず --dry-run で作る鍵のアカウントとリージョンを確かめてから、外して実行する）:
+  {TOOL} create --dry-run
+  {TOOL} create
+  {TOOL} create --tag 用途:出金 --tag 部署:経理
+
+注意:
+  - KMS の鍵は1本ごとに月額の料金がかかる。create は流すたびに鍵を1本作る
+  - 鍵を作った後で止まったときは、create をやり直さない。表示された set-alias のコマンドを流す
+
+{EXIT_CODES_HELP}
+''',
+)
+
+SET_ALIAS_HELP = (
+    '既にある鍵に、アドレスの別名を付ける（create が途中で止まった鍵、コンソールで作った鍵）',
+    f'''\
+例（まず --dry-run で付ける別名を確かめてから、外して実行する）:
+  {TOOL} set-alias {KEY_ID_ARG} --dry-run
+  {TOOL} set-alias {KEY_ID_ARG}
+
+既に同じ鍵に別名があれば「変更なし」。同じアドレスの別名が別の鍵を指していれば、何も変えずに止まる。
+
+{EXIT_CODES_HELP}
+''',
+)
+
+LIST_HELP = (
+    'N Suite の鍵（別名がアドレスの鍵）を一覧する（読み取り専用。何も変更しない）',
+    f'''\
+例:
+  {TOOL} list
+  {TOOL} list --verify --tags
+
+1行に1本、アドレス・鍵 ID・鍵 ARN の順で出す。--verify は、公開鍵から求めたアドレスと別名を照合する。
+
+{EXIT_CODES_HELP}
+''',
+)
+
+SHOW_ADDRESS_HELP = (
+    '鍵のアドレスを、公開鍵から求めて表示する（読み取り専用。何も変更しない）',
+    f'''\
+例:
+  {TOOL} show-address {KEY_ID_ARG}
+
+{EXIT_CODES_HELP}
+''',
+)
+
+ADD_TAGS_HELP = (
+    '鍵にタグを付ける（同じ名前のタグは値を上書きする）',
+    f'''\
+例:
+  {TOOL} add-tags {KEY_ID_ARG} 用途:出金 部署:経理
+
+すべてのタグの形を確かめてから、1回でまとめて付ける。
+
+{EXIT_CODES_HELP}
+''',
+)
+
+
+def add_command(sub: Any, name: str, texts: Tuple[str, str], common: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    summary, epilog = texts
+    return sub.add_parser(
+        name, parents=[common], help=summary, description=summary, epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
 
 def add_common_options(parser: argparse.ArgumentParser, suppress: bool) -> None:
     """共通のオプション。サブコマンドの前にも後にも書けるよう、サブコマンド側は既定値を持たない。"""
@@ -679,29 +777,34 @@ def add_common_options(parser: argparse.ArgumentParser, suppress: bool) -> None:
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     add_common_options(common, suppress=True)
-    parser = argparse.ArgumentParser(prog=TOOL_NAME, description='N Suite の AWS KMS 署名鍵（secp256k1）を作成・管理する')
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description='N Suite の AWS KMS 署名鍵（secp256k1）を作成・管理する',
+        epilog=MAIN_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument('--version', action='version', version=f'{TOOL_NAME} {VERSION}')
     add_common_options(parser, suppress=False)
     sub = parser.add_subparsers(dest='command', required=True)
 
-    create = sub.add_parser('create', parents=[common], help='鍵を作り、アドレスの別名を付ける')
+    create = add_command(sub, 'create', CREATE_HELP, common)
     create.add_argument('--tag', action='append', help='鍵に付けるタグ（名前:値。複数指定できる）')
     create.add_argument('--dry-run', action='store_true', help='作るものを表示するだけ')
     create.add_argument('--yes', action='store_true', help='確認を省略する')
 
-    set_alias = sub.add_parser('set-alias', parents=[common], help='既にある鍵に、アドレスの別名を付ける')
+    set_alias = add_command(sub, 'set-alias', SET_ALIAS_HELP, common)
     set_alias.add_argument('--key-id', required=True, help='鍵 ID または鍵 ARN')
     set_alias.add_argument('--dry-run', action='store_true', help='付ける別名を表示するだけ')
     set_alias.add_argument('--yes', action='store_true', help='確認を省略する')
 
-    listing = sub.add_parser('list', parents=[common], help='N Suite の鍵（別名がアドレスの鍵）を一覧する')
+    listing = add_command(sub, 'list', LIST_HELP, common)
     listing.add_argument('--tags', action='store_true', help='タグも表示する')
     listing.add_argument('--verify', action='store_true', help='公開鍵から求めたアドレスと別名を照合する')
 
-    show = sub.add_parser('show-address', parents=[common], help='鍵のアドレスを表示する')
+    show = add_command(sub, 'show-address', SHOW_ADDRESS_HELP, common)
     show.add_argument('--key-id', required=True, help='鍵 ID または鍵 ARN')
 
-    add_tags = sub.add_parser('add-tags', parents=[common], help='鍵にタグを付ける')
+    add_tags = add_command(sub, 'add-tags', ADD_TAGS_HELP, common)
     add_tags.add_argument('--key-id', required=True, help='鍵 ID または鍵 ARN')
     add_tags.add_argument('tags', nargs='+', metavar='名前:値', help='付けるタグ')
     return parser
