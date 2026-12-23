@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -825,6 +826,114 @@ def resolve_key_arns(
     return list(dict.fromkeys(resolved))
 
 
+class KeyCandidate(NamedTuple):
+    """一覧から選ぶときの鍵。tags が None なら、タグを読む権限が無い。"""
+    address: str
+    arn: str
+    description: str
+    created: str
+    tags: Optional[List[Tuple[str, str]]]
+    other_aliases: List[str]
+
+
+PICK_ATTEMPTS = 3
+LOOKUP_WORKERS = 8  # aws CLI を1本ずつ呼ぶと鍵20本で15秒ほどかかるため、並べて呼ぶ
+
+
+def _tags_of(aws: AwsCli, key_arn: str) -> Optional[List[Tuple[str, str]]]:
+    try:
+        listed = aws.call('kms', 'list-resource-tags', {'KeyId': key_arn}).get('Tags', [])
+    except AwsError as error:
+        if error.code == 'AccessDeniedException':
+            return None
+        raise
+    return [(str(t.get('TagKey', '')), str(t.get('TagValue', ''))) for t in listed]
+
+
+def _candidate(aws: AwsCli, address: str, key_id: str, other_aliases: List[str]) -> Optional[KeyCandidate]:
+    metadata = aws.call('kms', 'describe-key', {'KeyId': key_id})['KeyMetadata']
+    spec = metadata.get('KeySpec') or metadata.get('CustomerMasterKeySpec')
+    if metadata.get('KeyUsage') != REQUIRED_KEY_USAGE or spec != REQUIRED_KEY_SPEC:
+        return None
+    if metadata.get('KeyState') != 'Enabled':
+        return None
+    arn = str(metadata['Arn'])
+    return KeyCandidate(
+        address, arn, str(metadata.get('Description') or ''), str(metadata.get('CreationDate') or '')[:10],
+        _tags_of(aws, arn), other_aliases,
+    )
+
+
+def list_signing_keys(aws: AwsCli) -> List[KeyCandidate]:
+    """いまのリージョンで、別名がアドレス（nsuite-kmscli で作った形）の、署名に使える有効な鍵。新しく作ったものから並べる。"""
+    names_by_key: Dict[str, List[str]] = {}
+    for alias in aws.call('kms', 'list-aliases').get('Aliases', []):
+        if alias.get('TargetKeyId'):
+            names_by_key.setdefault(str(alias['TargetKeyId']), []).append(str(alias.get('AliasName', ''))[len('alias/'):])
+    lookups = []
+    for key_id, names in names_by_key.items():
+        addresses = [n for n in names if ADDRESS_PATTERN.match(n)]
+        if addresses:
+            lookups.append((addresses[0], key_id, [n for n in names if not ADDRESS_PATTERN.match(n)]))
+    with ThreadPoolExecutor(max_workers=LOOKUP_WORKERS) as pool:
+        found = list(pool.map(lambda lookup: _candidate(aws, *lookup), lookups))
+    return sorted((c for c in found if c), key=lambda c: c.created, reverse=True)
+
+
+def print_key_candidates(candidates: Sequence[KeyCandidate]) -> None:
+    print('このリージョンにある N Suite の鍵（署名用・有効なもの。新しい順）:')
+    width = len(str(len(candidates)))
+    for number, key in enumerate(candidates, 1):
+        print(f'  {number:>{width}}) {key.address}  作成: {key.created or "（不明）"}')
+        details = []
+        if key.description:
+            details.append(f'説明: {key.description}')
+        if key.tags is None:
+            details.append('タグ: （読む権限がありません）')
+        elif key.tags:
+            details.append('タグ: ' + ', '.join(f'{k}={v}' for k, v in key.tags))
+        if key.other_aliases:
+            details.append('別名: ' + ', '.join(key.other_aliases))
+        for detail in details:
+            print(f'  {" " * width}  {detail}')
+
+
+def _parse_choice(answer: str, count: int) -> Optional[List[int]]:
+    """'1, 3' を [0, 2] にする。範囲外・数字以外が1つでもあれば None。"""
+    numbers = [part.strip() for part in answer.split(',')]
+    if not all(n.isdigit() and 1 <= int(n) <= count for n in numbers):
+        return None
+    return list(dict.fromkeys(int(n) - 1 for n in numbers))
+
+
+def pick_key_arns(aws: AwsCli, ask: Optional[Callable[[str], Optional[str]]]) -> List[str]:
+    """鍵を指定しなかったときに一覧から選ばせる。ask が None（--yes）か、対話できなければ選ばずに止める。"""
+    candidates = list_signing_keys(aws)
+    if not candidates:
+        raise _key_not_found(
+            'N Suite の', '。--key-address <アドレス>・--key-alias <別名>・--key-arn <ARN> で指定することもできます',
+        )
+    print_key_candidates(candidates)
+    for _ in range(PICK_ATTEMPTS if ask else 0):
+        answer = ask('使う鍵の番号を入力してください（複数はカンマ区切り、空で中止）: ')
+        if answer is None:
+            break
+        if not answer.strip():
+            raise UsageError('鍵を選ばなかったため中止しました')
+        chosen = _parse_choice(answer, len(candidates))
+        if chosen is None:
+            print(f'1〜{len(candidates)} の番号で入力してください')
+            continue
+        for index in chosen:
+            print(f'鍵: {candidates[index].address} → {candidates[index].arn}')
+        return [candidates[index].arn for index in chosen]
+    else:
+        if ask:
+            raise UsageError(f'番号を {PICK_ATTEMPTS} 回続けて読み取れなかったため中止しました')
+    lines = '\n'.join(f'    --key-address {key.address}' for key in candidates)
+    raise UsageError(f'鍵を選べないため止めました。使う鍵を次のどれかで指定して実行し直してください:\n{lines}')
+
+
 def validate_signing_key(aws: AwsCli, key_arn: str) -> None:
     region, _ = parse_key_arn(key_arn)
     metadata = aws.call('kms', 'describe-key', {'KeyId': key_arn}, region=region)['KeyMetadata']
@@ -848,6 +957,16 @@ def user_arn_for(identity: Dict[str, Any], path: str, user_name: str) -> str:
     match = USER_ARN_PATTERN.match(identity['Arn']) or re.match(r'^arn:(aws[a-z-]*):', identity['Arn'])
     partition = match.group(1) if match else 'aws'
     return f'arn:{partition}:iam::{identity["Account"]}:user{path}{user_name}'
+
+
+def default_ask(prompt: str) -> Optional[str]:
+    """対話できなければ None。"""
+    if not sys.stdin.isatty():
+        return None
+    try:
+        return input(prompt)
+    except EOFError:
+        return ''
 
 
 def default_confirm(message: str) -> bool:
@@ -1555,13 +1674,17 @@ def main(
     aws: Any = None,
     now: Optional[Callable[[], datetime]] = None,
     confirm: Callable[[str], bool] = default_confirm,
+    ask: Callable[[str], Optional[str]] = default_ask,
 ) -> int:
     args = build_parser().parse_args(argv)
     client = aws or AwsCli(profile=args.profile)
     current = (now or (lambda: datetime.now(timezone.utc)))()
     try:
         if args.command in ('check', 'onboard', 'require-mfa'):
-            resolved = resolve_key_arns(client, args.key_arn, args.key_address, args.key_alias)
+            if args.key_arn or args.key_address or args.key_alias:
+                resolved = resolve_key_arns(client, args.key_arn, args.key_address, args.key_alias)
+            else:
+                resolved = pick_key_arns(client, None if getattr(args, 'yes', False) else ask)
             args = argparse.Namespace(**{**vars(args), 'key_arn': resolved})
         if args.command == 'check':
             return run_check(client, args, current)
@@ -1571,9 +1694,11 @@ def main(
             return run_require_mfa(client, args, current, confirm)
         return run_allow_mfa_registration(client, args, current, confirm)
     except UsageError as error:
+        sys.stdout.flush()  # 先に出した一覧などより後にエラーを出す（パイプでは stdout だけがバッファされる）
         print(f'エラー: {error}', file=sys.stderr)
         return EXIT_ERROR
     except AwsError as error:
+        sys.stdout.flush()
         print(f'AWS の呼び出しに失敗しました: {error}', file=sys.stderr)
         return EXIT_ERROR
 

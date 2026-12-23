@@ -1784,14 +1784,6 @@ class KeySelectorTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('複数', out)
 
-    def test_鍵の指定が1つも無ければ止める(self) -> None:
-        aws = self.check_aws()
-        for command in (['check'], ['onboard', '--dry-run'], ['require-mfa', '--dry-run']):
-            with self.subTest(command=command):
-                code, out = self.run_main(aws, [*command, '--user', USER])
-                self.assertEqual(code, 2)
-                self.assertIn('--key-address', out)
-
     def test_onboardでもアドレスで指定できポリシーにはARNを書く(self) -> None:
         aws = FakeAws({**onboard_responses(), **key_lookup()})
         code, _ = self.run_main(aws, ['onboard', '--user', USER, '--key-address', ADDRESS, *secret_file_args(self), '--yes'])
@@ -1804,6 +1796,177 @@ class KeySelectorTest(unittest.TestCase):
         code, out = self.run_main(aws, ['require-mfa', '--user', USER, '--key-address', ADDRESS, '--dry-run'])
         self.assertIn(code, (0, 1))
         self.assertIn(f'鍵: {KEY_ARN}', out)
+
+
+OTHER_ADDRESS = '0x1111111111111111111111111111111111111111'
+OTHER_KEY_ID = '0000aaaa-12ab-34cd-56ef-1234567890ab'
+OTHER_KEY_ARN = f'arn:aws:kms:ap-northeast-1:{ACCOUNT}:key/{OTHER_KEY_ID}'
+
+
+def picker_lookup(extra_keys: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[Tuple[str, str], Response]:
+    """鍵の一覧。別名 → (鍵 ID, ARN, 用途, 鍵の種類, 状態)。既定は N Suite の鍵2本と、候補にしてはいけない鍵。"""
+    keys: Dict[str, Dict[str, str]] = {
+        f'alias/{ADDRESS}': {'id': KEY_ID, 'arn': KEY_ARN, 'description': 'A社テスト用', 'created': '2026-11-02T09:00:00+09:00'},
+        f'alias/{OTHER_ADDRESS}': {'id': OTHER_KEY_ID, 'arn': OTHER_KEY_ARN},
+        'alias/not-an-address': {'id': 'k-named', 'arn': 'arn:aws:kms:ap-northeast-1:1:key/k-named'},
+        'alias/0x2222222222222222222222222222222222222222': {
+            'id': 'k-encrypt', 'arn': 'arn:aws:kms:ap-northeast-1:1:key/k-encrypt', 'usage': 'ENCRYPT_DECRYPT',
+        },
+        'alias/0x3333333333333333333333333333333333333333': {
+            'id': 'k-disabled', 'arn': 'arn:aws:kms:ap-northeast-1:1:key/k-disabled', 'state': 'Disabled',
+        },
+    }
+    keys.update(extra_keys or {})
+
+    def describe(params: Dict[str, Any]) -> Dict[str, Any]:
+        for name, key in keys.items():
+            if params['KeyId'] in (name, key['id'], key['arn']):
+                return {'KeyMetadata': {
+                    'Arn': key['arn'], 'KeyUsage': key.get('usage', 'SIGN_VERIFY'),
+                    'KeySpec': 'ECC_SECG_P256K1', 'KeyState': key.get('state', 'Enabled'),
+                    'Description': key.get('description', ''), 'CreationDate': key.get('created', '2026-01-05T00:00:00Z'),
+                }}
+        raise tool.AwsError('NotFoundException', 'not found')
+
+    def tags(params: Dict[str, Any]) -> Dict[str, Any]:
+        if params['KeyId'] == OTHER_KEY_ARN:
+            raise tool.AwsError('AccessDeniedException', 'not authorized: kms:ListResourceTags')
+        if params['KeyId'] == KEY_ARN:
+            return {'Tags': [{'TagKey': 'Owner', 'TagValue': 'sales'}, {'TagKey': 'Env', 'TagValue': 'test'}]}
+        return {'Tags': []}
+
+    return {
+        ('kms', 'list-aliases'): {'Aliases': [{'AliasName': n, 'TargetKeyId': k['id']} for n, k in keys.items()]},
+        ('kms', 'describe-key'): describe,
+        ('kms', 'list-resource-tags'): tags,
+    }
+
+
+class PickKeyTest(unittest.TestCase):
+    """鍵を指定しなければ、このリージョンの N Suite の鍵を一覧にして番号で選ばせる（アドレスも探しに行かなくてよい）。"""
+
+    def run_main(self, aws: FakeAws, argv: List[str], answers: Optional[List[str]] = None) -> Tuple[int, str]:
+        replies = iter(answers) if answers is not None else None
+        asked: List[str] = []
+
+        def ask(prompt: str) -> Optional[str]:
+            asked.append(prompt)
+            return None if replies is None else next(replies)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = tool.main(argv, aws=aws, now=lambda: NOW, confirm=lambda _: True, ask=ask)
+        self.asked = asked
+        return code, out.getvalue()
+
+    def check_aws(self, extra: Optional[Dict[str, Dict[str, str]]] = None) -> FakeAws:
+        return FakeAws({**check_responses('implicitDeny', 'allowed'), **picker_lookup(extra)})
+
+    def simulated_keys(self, aws: FakeAws) -> List[str]:
+        return aws.params_of('iam', 'simulate-principal-policy')['ResourceArns']
+
+    def test_番号で選んだ鍵を使う(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER], ['2'])
+        self.assertNotEqual(code, 2)  # 偽のシミュレーションは1本目の鍵にしか答えないので、止まらなかったことだけを見る
+        self.assertEqual(self.simulated_keys(aws), [OTHER_KEY_ARN])
+        self.assertIn(f'1) {ADDRESS}', out)
+        self.assertIn(f'2) {OTHER_ADDRESS}', out)
+        self.assertIn(f'鍵: {OTHER_ADDRESS} → {OTHER_KEY_ARN}', out)
+
+    def test_候補には説明欄とタグと作成日を出す(self) -> None:
+        _, out = self.run_main(self.check_aws(), ['check', '--user', USER], ['1'])
+        self.assertIn('説明: A社テスト用', out)
+        self.assertIn('タグ: Owner=sales, Env=test', out)
+        self.assertIn('作成: 2026-11-02', out)
+
+    def test_アドレス以外の別名も出す(self) -> None:
+        extra = {'alias/sales-demo': {'id': KEY_ID, 'arn': KEY_ARN}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertIn('別名: sales-demo', out)
+
+    def test_新しく作った鍵から並べる(self) -> None:
+        newest = '0x4444444444444444444444444444444444444444'
+        extra = {f'alias/{newest}': {'id': 'k-new', 'arn': 'arn:aws:kms:ap-northeast-1:1:key/k-new', 'created': '2026-12-20T00:00:00Z'}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertLess(out.index(f'1) {newest}'), out.index(f'2) {ADDRESS}'))
+        self.assertIn(f'3) {OTHER_ADDRESS}', out)
+
+    def test_空の説明欄は行ごと省く(self) -> None:
+        _, out = self.run_main(self.check_aws(), ['check', '--user', USER], ['1'])
+        self.assertNotIn('説明: （なし）', out)
+
+    def test_タグを読む権限が無くても選べる(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER], ['2'])
+        self.assertNotEqual(code, 2)
+        self.assertIn('タグ: （読む権限がありません）', out)
+
+    def test_カンマ区切りで複数選べる(self) -> None:
+        aws = self.check_aws()
+        code, _ = self.run_main(aws, ['check', '--user', USER], ['1, 2'])
+        self.assertNotEqual(code, 2)
+        self.assertEqual(self.simulated_keys(aws), [KEY_ARN, OTHER_KEY_ARN])
+
+    def test_署名用でない鍵と無効な鍵と別名がアドレスでない鍵は候補に出さない(self) -> None:
+        _, out = self.run_main(self.check_aws(), ['check', '--user', USER], ['1'])
+        for hidden in ['not-an-address', '0x2222', '0x3333']:
+            self.assertNotIn(hidden, out)
+
+    def test_範囲外や数字以外は聞き直す(self) -> None:
+        aws = self.check_aws()
+        code, out = self.run_main(aws, ['check', '--user', USER], ['3', 'abc', '1'])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.simulated_keys(aws), [KEY_ARN])
+        self.assertEqual(len(self.asked), 3)
+
+    def test_3回続けて誤れば止める(self) -> None:
+        aws = self.check_aws()
+        code, _ = self.run_main(aws, ['check', '--user', USER], ['9', '9', '9'])
+        self.assertEqual(code, 2)
+        self.assertNotIn('iam simulate-principal-policy', aws.operations())
+
+    def test_何も入力しなければ中止する(self) -> None:
+        aws = FakeAws({**onboard_responses(), **picker_lookup()})
+        code, out = self.run_main(aws, ['onboard', '--user', USER, *secret_file_args(self), '--dry-run'], [''])
+        self.assertEqual(code, 2)
+        self.assertIn('中止', out)
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+
+    def test_対話できなければ選ばずに候補をkey_address付きで出して止める(self) -> None:
+        aws = FakeAws({**onboard_responses(), **picker_lookup()})
+        code, out = self.run_main(aws, ['onboard', '--user', USER, *secret_file_args(self), '--dry-run'])
+        self.assertEqual(code, 2)
+        self.assertIn(f'--key-address {ADDRESS}', out)
+        self.assertIn(f'--key-address {OTHER_ADDRESS}', out)
+        self.assertNotIn('iam get-user', aws.operations())
+
+    def test_yesを付けていても選ばせずに止める(self) -> None:
+        aws = FakeAws({**onboard_responses(), **picker_lookup()})
+        code, _ = self.run_main(aws, ['onboard', '--user', USER, *secret_file_args(self), '--yes'], ['1'])
+        self.assertEqual(code, 2)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(set(aws.operations()) & MUTATING, set())
+
+    def test_候補が無ければ指定のしかたを案内して止める(self) -> None:
+        aws = FakeAws({**check_responses('implicitDeny', 'allowed'), ('kms', 'list-aliases'): {'Aliases': []}})
+        code, out = self.run_main(aws, ['check', '--user', USER], ['1'])
+        self.assertEqual(code, 2)
+        self.assertIn('--key-arn', out)
+        self.assertIn('リージョン', out)
+
+    def test_選んだ鍵は次に貼るコマンドにARNで入る(self) -> None:
+        secret = secret_file_args(self)
+        aws = FakeAws({**onboard_responses(), **picker_lookup()})
+        _, out = self.run_main(aws, ['onboard', '--user', USER, *secret, '--dry-run'], ['1'])
+        self.assertIn(
+            f'python3 nsuite_kms_mfa.py onboard --user {USER} --key-arn {KEY_ARN} --secret-file {secret[1]}', out,
+        )
+
+    def test_同じ鍵に別名が2つあっても候補は1つ(self) -> None:
+        extra = {f'alias/{ADDRESS.lower()}': {'id': KEY_ID, 'arn': KEY_ARN}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertNotIn('3)', out)
 
 
 class NextCommandTest(unittest.TestCase):
