@@ -834,10 +834,18 @@ class KeyCandidate(NamedTuple):
     created: str
     tags: Optional[List[Tuple[str, str]]]
     other_aliases: List[str]
+    shared_address: bool  # 同じアドレスの別名が別の鍵にもある（どちらが本物か別名だけでは決められない）
 
 
 PICK_ATTEMPTS = 3
+DETAIL_LIMIT = 80
 LOOKUP_WORKERS = 8  # aws CLI を1本ずつ呼ぶと鍵20本で15秒ほどかかるため、並べて呼ぶ
+
+
+def _printable(text: str) -> str:
+    """AWS から来た自由な文字列を1行で安全に出す。改行・制御文字・表示の向きを変える文字は置き換え、長ければ切る。"""
+    cleaned = ''.join(' ' if c.isspace() else c if c.isprintable() else '?' for c in text)
+    return cleaned if len(cleaned) <= DETAIL_LIMIT else cleaned[:DETAIL_LIMIT] + '…'
 
 
 def _tags_of(aws: AwsCli, key_arn: str) -> Optional[List[Tuple[str, str]]]:
@@ -850,7 +858,9 @@ def _tags_of(aws: AwsCli, key_arn: str) -> Optional[List[Tuple[str, str]]]:
     return [(str(t.get('TagKey', '')), str(t.get('TagValue', ''))) for t in listed]
 
 
-def _candidate(aws: AwsCli, address: str, key_id: str, other_aliases: List[str]) -> Optional[KeyCandidate]:
+def _candidate(
+    aws: AwsCli, address: str, key_id: str, other_aliases: List[str], shared_address: bool,
+) -> Optional[KeyCandidate]:
     metadata = aws.call('kms', 'describe-key', {'KeyId': key_id})['KeyMetadata']
     spec = metadata.get('KeySpec') or metadata.get('CustomerMasterKeySpec')
     if metadata.get('KeyUsage') != REQUIRED_KEY_USAGE or spec != REQUIRED_KEY_SPEC:
@@ -860,7 +870,7 @@ def _candidate(aws: AwsCli, address: str, key_id: str, other_aliases: List[str])
     arn = str(metadata['Arn'])
     return KeyCandidate(
         address, arn, str(metadata.get('Description') or ''), str(metadata.get('CreationDate') or '')[:10],
-        _tags_of(aws, arn), other_aliases,
+        _tags_of(aws, arn), other_aliases, shared_address,
     )
 
 
@@ -870,11 +880,21 @@ def list_signing_keys(aws: AwsCli) -> List[KeyCandidate]:
     for alias in aws.call('kms', 'list-aliases').get('Aliases', []):
         if alias.get('TargetKeyId'):
             names_by_key.setdefault(str(alias['TargetKeyId']), []).append(str(alias.get('AliasName', ''))[len('alias/'):])
+    keys_by_address: Dict[str, set] = {}
+    for key_id, names in names_by_key.items():
+        for name in names:
+            if ADDRESS_PATTERN.match(name):
+                keys_by_address.setdefault(name.lower(), set()).add(key_id)
     lookups = []
     for key_id, names in names_by_key.items():
         addresses = [n for n in names if ADDRESS_PATTERN.match(n)]
-        if addresses:
-            lookups.append((addresses[0], key_id, [n for n in names if not ADDRESS_PATTERN.match(n)]))
+        if not addresses:
+            continue
+        primary = addresses[0]
+        # 大文字小文字だけ違う同じアドレスは省き、別のアドレスの別名は隠さずに出す
+        others = [n for n in names if n.lower() != primary.lower()]
+        shared = any(len(keys_by_address[a.lower()]) > 1 for a in addresses)
+        lookups.append((primary, key_id, list(dict.fromkeys(others)), shared))
     with ThreadPoolExecutor(max_workers=LOOKUP_WORKERS) as pool:
         found = list(pool.map(lambda lookup: _candidate(aws, *lookup), lookups))
     return sorted((c for c in found if c), key=lambda c: c.created, reverse=True)
@@ -886,14 +906,17 @@ def print_key_candidates(candidates: Sequence[KeyCandidate]) -> None:
     for number, key in enumerate(candidates, 1):
         print(f'  {number:>{width}}) {key.address}  作成: {key.created or "（不明）"}')
         details = []
+        if key.shared_address:
+            details.append('注意: 同じアドレスの別名が別の鍵にもあります。ARN を確かめてから選んでください')
+            details.append(f'ARN: {key.arn}')
         if key.description:
-            details.append(f'説明: {key.description}')
+            details.append(f'説明: {_printable(key.description)}')
         if key.tags is None:
             details.append('タグ: （読む権限がありません）')
         elif key.tags:
-            details.append('タグ: ' + ', '.join(f'{k}={v}' for k, v in key.tags))
+            details.append('タグ: ' + _printable(', '.join(f'{k}={v}' for k, v in key.tags)))
         if key.other_aliases:
-            details.append('別名: ' + ', '.join(key.other_aliases))
+            details.append('別名: ' + _printable(', '.join(key.other_aliases)))
         for detail in details:
             print(f'  {" " * width}  {detail}')
 

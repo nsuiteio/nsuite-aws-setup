@@ -1896,6 +1896,30 @@ class PickKeyTest(unittest.TestCase):
         _, out = self.run_main(self.check_aws(), ['check', '--user', USER], ['1'])
         self.assertNotIn('説明: （なし）', out)
 
+    def test_説明欄やタグの制御文字はそのまま出さない(self) -> None:
+        extra = {f'alias/{ADDRESS}': {'id': KEY_ID, 'arn': KEY_ARN, 'description': 'ok\x1b[2J\n  1) 0xfake\u202e', 'created': '2026-11-02T00:00:00Z'}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertNotIn('\x1b', out)
+        self.assertNotIn('\u202e', out)
+        self.assertNotIn('\n  1) 0xfake', out)
+
+    def test_長い説明欄は切り詰める(self) -> None:
+        extra = {f'alias/{ADDRESS}': {'id': KEY_ID, 'arn': KEY_ARN, 'description': 'x' * 500, 'created': '2026-11-02T00:00:00Z'}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertNotIn('x' * 200, out)
+        self.assertIn('…', out)
+
+    def test_同じアドレスの別名が別の鍵にもあれば注意を出す(self) -> None:
+        extra = {f'alias/{ADDRESS.lower()}': {'id': 'k-twin', 'arn': 'arn:aws:kms:ap-northeast-1:1:key/k-twin'}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertEqual(out.count('同じアドレスの別名が別の鍵にもあります'), 2)
+
+    def test_別のアドレスの別名も隠さない(self) -> None:
+        third = '0x5555555555555555555555555555555555555555'
+        extra = {f'alias/{third}': {'id': KEY_ID, 'arn': KEY_ARN}}
+        _, out = self.run_main(self.check_aws(extra), ['check', '--user', USER], ['1'])
+        self.assertIn(f'別名: {third}', out)
+
     def test_タグを読む権限が無くても選べる(self) -> None:
         aws = self.check_aws()
         code, out = self.run_main(aws, ['check', '--user', USER], ['2'])
