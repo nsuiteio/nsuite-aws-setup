@@ -223,15 +223,16 @@ class BuildPolicyTest(unittest.TestCase):
                     },
                 )
 
-    def test_KMSポリシーはN_Suiteのウォレットが呼ぶ5つの操作を許可する(self) -> None:
-        # ListAliases は N Suite のウォレットの「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う
+    def test_KMSポリシーはN_Suiteのウォレットとモバイルアプリが呼ぶ6つの操作を許可する(self) -> None:
+        # ListAliases は N Suite のウォレットの「鍵を選択」画面でエイリアス名（アドレス）を出すのに使う。
+        # ListKeyPolicies はモバイルアプリが「アドレスを取得」で鍵ごとに呼び、拒否されると取得全体が失敗する
         policy = tool.build_kms_policy([KEY_ARN])
         by_sid = {s['Sid']: s for s in policy['Statement']}
         self.assertEqual(by_sid['NsuiteListKeysAndAliases']['Action'], ['kms:ListAliases', 'kms:ListKeys'])
         self.assertEqual(by_sid['NsuiteListKeysAndAliases']['Resource'], '*')
         self.assertEqual(
             by_sid['NsuiteUseKeys']['Action'],
-            ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign'],
+            ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:ListKeyPolicies', 'kms:Sign'],
         )
         self.assertEqual(by_sid['NsuiteUseKeys']['Resource'], [KEY_ARN])
 
@@ -1128,6 +1129,17 @@ class OnboardKeysAndAccessKeyTest(unittest.TestCase):
         out = self.run_onboard(aws, self.OTHER_KEY_ARN)
         document = json.loads(aws.params_of('iam', 'put-user-policy')['PolicyDocument'])
         self.assertEqual(document, tool.build_kms_policy(sorted([KEY_ARN, self.OTHER_KEY_ARN])))
+        self.assertIn('更新する', out)
+
+    def test_ListKeyPoliciesが無い既存の許可は同じ鍵で実行し直すと足す(self) -> None:
+        # kms-signer-v3.0.0 までの onboard が付けた文面。同じ鍵で onboard し直せば移行できる
+        without_key_policies = tool.build_kms_policy([KEY_ARN])
+        without_key_policies['Statement'][1]['Action'] = ['kms:DescribeKey', 'kms:GetPublicKey', 'kms:Sign']
+        aws = self.existing_user(without_key_policies, [{'AccessKeyId': 'AKIAX', 'Status': 'Active'}])
+        out = self.run_onboard(aws, KEY_ARN)
+        document = json.loads(aws.params_of('iam', 'put-user-policy')['PolicyDocument'])
+        self.assertEqual(document, tool.build_kms_policy([KEY_ARN]))
+        self.assertIn('kms:ListKeyPolicies', document['Statement'][1]['Action'])
         self.assertIn('更新する', out)
 
     def test_別の鍵で実行しても既存の鍵の許可を消さずに足す(self) -> None:
