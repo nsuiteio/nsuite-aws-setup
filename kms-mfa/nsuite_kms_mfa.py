@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = '2.2.0'
+VERSION = '2.3.0'
 KMS_POLICY_NAME = 'NsuiteKmsSign'
 REGISTRATION_POLICY_NAME = 'NsuiteMfaRegistration'
 # 手作業の手順（nst-docs）が以前付けていた登録用ポリシーの名前。check と require-mfa は両方を登録用として扱う
@@ -1564,6 +1564,7 @@ USER_AND_KEY = '--user <ユーザー名> --key-address <鍵のアドレス 0x…
 
 MAIN_EPILOG = f'''\
 鍵は --key-address（nsuite-kmscli が表示するアドレス 0x…）・--key-alias・--key-arn のどれでも指定できる。
+鍵を指定しなければ、いまのリージョンの鍵を一覧にして番号で選ばせる（--yes のときと対話できないときは、候補を出して止める）。
 --dry-run の後に「次はこれを貼って実行してください」と、そのまま貼れる本実行のコマンドを表示する。
 
 使う順番（新しい署名者）: onboard → 署名者が N Suite のウォレットで MFA を登録 → check
@@ -1645,7 +1646,7 @@ def add_command(sub: Any, name: str, texts: Tuple[str, str]) -> argparse.Argumen
 
 def add_key_arguments(command: argparse.ArgumentParser) -> None:
     """鍵の指定。どれか1つ以上（組み合わせてもよい）。ARN 以外は ARN に直して使う。"""
-    keys = command.add_argument_group('鍵の指定（どれか1つ以上。複数指定できる）')
+    keys = command.add_argument_group('鍵の指定（複数指定できる。指定しなければ一覧から選ぶ）')
     keys.add_argument('--key-address', action='append', default=[], help='鍵のアドレス（nsuite-kmscli が表示する 0x…）')
     keys.add_argument('--key-alias', action='append', default=[], help='鍵の別名（alias/ は省略できる）')
     keys.add_argument('--key-arn', action='append', default=[], help='鍵の ARN')
